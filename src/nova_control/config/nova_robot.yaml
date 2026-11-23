@@ -1,0 +1,263 @@
+# =====================================================================================
+#  NOVA lower body - THE robot definition file
+# =====================================================================================
+#  Everything about the motors lives here: which bus, which CAN id, which model, which way is
+#  positive, joint ranges, gains, speed caps, torque caps, leadscrew geometry, ankle mapping.
+#  The node validates the whole file at start-up and refuses to run with a clear message if
+#  anything is missing or inconsistent.
+#
+#  UNITS: angles rad, angular speed rad/s, torque N*m, gains N*m/rad and N*m*s/rad,
+#         prismatic positions mm, prismatic speed mm/s.
+#
+#  JOINT SPACE vs MOTOR SPACE
+#    Every value under `joint:` / `pitch:` / `roll:` is in JOINT space - the same numbers the
+#    simulator / policy uses. The node converts to motor space using:
+#      positive_direction   which physical rotation of the motor counts as joint-positive
+#      calibration file     motor angle at joint zero (see calibration_file below)
+#      ankle model          2 motors <-> pitch/roll
+#
+#  !!! VALUES MARKED "VERIFY" ARE PLACEHOLDERS. Check each one before trusting it. !!!
+#  Gains/defaults/limits marked "SIM" must be copied from the IsaacLab env cfg.
+# =====================================================================================
+
+robot:
+  rate_hz: 200
+  # The direction the RobStride firmware calls "positive", seen LOOKING AT THE OUTPUT FACE
+  # of the motor. VERIFY ONCE on the bench (see docs/BENCH_TESTS.md test 2): if a motor that
+  # you configured as `ccw` turns clockwise when its joint goes positive, change this one line.
+  motor_native_positive: ccw
+  calibration_file: ~/jp_ws/calibration/calibration.yaml   # joint zeros (committed to git)
+  state_dir: ~/jp_ws/state                                  # leadscrew positions (NOT in git)
+  rt:
+    priority: 80        # SCHED_FIFO; needs rtprio permission (README "real-time setup")
+    cpu: 3              # pin the control thread to core 3 (-1 = do not pin)
+    lock_memory: true
+
+# One entry per CAN channel. `enabled: false` = that leg is ignored completely
+# (not polled, not enabled, its joints are reported as invalid).
+# PiCAN FD Duo naming: physical J1/CAN-A shows up as can1, J2/CAN-B as can0.
+buses:
+  left_leg:
+    interface: can1
+    enabled: false      # motors 1-8 not plugged in yet -> set true when they are
+  right_leg:
+    interface: can0
+    enabled: true       # motors 9-16 (the leg currently connected)
+
+safety:
+  action_timeout_ms: 100        # ACTIVE: no /nova/actions for this long -> on_action_timeout
+  on_action_timeout: damp       # damp | hold
+  motor_can_timeout_ms: 200     # written into each motor: if the Pi goes silent the motor resets
+  feedback_lost_ms: 50          # enabled motor silent this long -> fault
+  offline_after_ms: 500         # disabled motor silent this long -> shown offline
+  disabled_poll_hz: 50          # how often disabled motors are asked for their position
+  enable_reply_timeout_ms: 25
+  enable_retries: 3
+  soft_start_s: 3.0             # ramp from current pose to default pose
+  temperature_warn_c: 70.0      # VERIFY against the motor datasheets
+  temperature_fault_c: 85.0     # VERIFY
+  position_hard_margin: 0.15    # rad beyond the range (measured) -> fault
+  branch_slack: 0.30            # rad tolerance when resolving which motor turn we are on
+  auto_revive: true             # in DAMP, try to re-enable FAULTED motors into damping only
+  revive_period_s: 2.0
+  max_revive_attempts: 5
+  estop_disable_after_s: 3.0    # software e-stop: damp, then disable after this long
+  # Measured speed of any revolute/ankle joint above this for 3 ticks (15 ms) -> fault (0 = off).
+  # Also: a motor whose speed reading is pinned at its model maximum -> fault (runaway).
+  # SIM: set a bit above the fastest joint speed seen while walking in IsaacLab.
+  joint_velocity_limit: 15.0
+  # Black box: the last N seconds of every joint/motor are always recorded. On any fault the
+  # recording continues blackbox_post_s more, then goes to <state_dir>/blackbox/*.csv (newest 50).
+  blackbox_seconds: 4.0
+  blackbox_post_s: 1.0
+
+# =====================================================================================
+#  MEASURED RANGES  <<< EDIT HERE when a range changes (nothing else to change) >>>
+# =====================================================================================
+#  Plain DEGREES of the motor, exactly as `tools/read_leg.py` shows them in "pos deg":
+#      motor: [one end, other end]      (order does not matter; null = not measured yet)
+#  Restart the node after editing. It converts to radians around the calibrated joint zero,
+#  stays `margin` degrees away from both ends, and prints the resulting limits at start-up.
+#  Hip and knee: the TIGHTER of this and min/max of x-gains below is used, so to widen a joint
+#  past the sim limits change both. For the ankle (2 motors, pitch+roll)
+#  it only shrinks the pitch/roll limits when they would push a motor past its range.
+#  These are raw motor angles: if a motor is re-zeroed (motor_studio / setzero_test), its numbers
+#  here are wrong until you measure them again. `novactl calibrate` does not change them.
+#  Leadscrews are not here: they use min_mm / max_mm in x-gains.
+measured_ranges_deg:
+  margin: 6.0                              # deg kept clear of each end (>= 0.1 rad)
+  # ---- right leg, by hand, 2026-11-22
+  right_hip_pitch:         [0.0, 180.0]    # id 9   leg fully forward      -> fully back
+  right_hip_roll:          [5.0, 130.0]    # id 10  inward, legs together  -> outward
+  right_hip_yaw:           [45.0, 315.0]   # id 11  twisted outward        -> other way (VERIFY)
+  right_knee_pitch:        [98.0, 210.0]   # id 13  extended -> contracted. First measured as 110; the zero pose
+                                           # (straight, 104.5) wins: 98 leaves it inside the 6 deg margin
+  right_ankle_motor_left:  [12.3, 148.1]   # id 15  toes up                -> toes down
+  right_ankle_motor_right: [349.0, 221.1]  # id 16  toes up                -> toes down
+  # ---- left leg: not measured yet
+  left_hip_pitch: null
+  left_hip_roll: null
+  left_hip_yaw: null
+  left_knee_pitch: null
+  left_ankle_motor_left: null
+  left_ankle_motor_right: null
+
+# -------------------------------------------------------------------------------------
+# Reusable blocks (YAML anchors) - change a value here and every joint using it follows.
+# -------------------------------------------------------------------------------------
+x-gains:
+  # Conservative FIRST-TEST gains. SIM: replace with NOVA_REVOLUTE_GAINS from IsaacLab.
+  hip_pitch: &hip_pitch_joint
+    {min: -2.00, max: 2.00, default: 0.0, kp: 30.0, kd: 2.0, max_rate: 5.0, damping_kd: 3.0, max_tracking_error: 0.5}
+  hip_roll: &hip_roll_joint
+    {min: -0.79, max: 0.79, default: 0.0, kp: 30.0, kd: 2.0, max_rate: 5.0, damping_kd: 3.0, max_tracking_error: 0.5}
+  hip_yaw: &hip_yaw_joint
+    {min: -0.79, max: 0.79, default: 0.0, kp: 20.0, kd: 1.5, max_rate: 5.0, damping_kd: 2.0, max_tracking_error: 0.5}
+  knee: &knee_joint
+    {min: -2.09, max: 2.09, default: 0.0, kp: 30.0, kd: 2.0, max_rate: 5.0, damping_kd: 3.0, max_tracking_error: 0.5}
+  # ANKLE RANGES ARE DELIBERATELY SMALL. With crank 29.2 mm / follower 63.2 mm the linkage
+  # can only swing ~0.96 rad of pitch IN TOTAL (shared with roll), far less than the sim's
+  # +-0.87 / +-0.44. Measure the real mechanical range (BENCH_TESTS.md test 6) before widening.
+  ankle_pitch: &ankle_pitch_joint
+    {min: -0.30, max: 0.30, default: 0.0, kp: 15.0, kd: 0.8, max_rate: 5.0, damping_kd: 1.0, max_tracking_error: 0.4}
+  ankle_roll: &ankle_roll_joint
+    {min: -0.20, max: 0.20, default: 0.0, kp: 15.0, kd: 0.8, max_rate: 5.0, damping_kd: 1.0, max_tracking_error: 0.4}
+  leadscrew: &leadscrew
+    lead_mm: 8.0              # 8 mm per motor turn, RS00 directly on the screw
+    min_mm: 0.0               # 0 = retracted; right leg zeroed ~10 mm before the hardware collides
+    max_mm: 85.0              # 85 / 8 = 10.6 turns
+    target_margin_mm: 0.5     # targets clamped to [0.5, 84.5]
+    hard_limit_margin_mm: 1.5 # measured outside [-1.5, 86.5] -> fault
+    max_speed_mm_s: 5.0
+    slow_zone_mm: 3.0         # within 3 mm of either end...
+    slow_speed_mm_s: 1.0      # ...move at most 1 mm/s
+    position_gain: 4.0        # 1/s
+    kd: 1.0                   # motor velocity-loop gain (MIT kd, RS00 max 5)
+    deadband_mm: 0.05
+    stall_timeout_s: 1.0
+  ankle_linear: &ankle_linear
+    # motor_left  = left_pitch  * pitch + left_roll  * roll   (rad, relative to flat foot)
+    # motor_right = right_pitch * pitch + right_roll * roll
+    # 2.16 = follower 63.2 / crank 29.2 (pitch), 2.13 = roll arm 62.17 / crank 29.2 (roll).
+    # SIGNS: VERIFY on the bench (docs/BENCH_TESTS.md test 6).
+    left_pitch: 2.16
+    left_roll: 2.13
+    right_pitch: 2.16
+    right_roll: -2.13
+  ankle_linkage: &ankle_linkage
+    # Exact geometry, used when `model: linkage`. OPEN VARIABLES - confirm with CAD.
+    crank_mm: 29.20           # driver, on the motor
+    rod_mm: 197.3             # coupler
+    follower_mm: 63.2         # on the foot, pitch axis to rod end
+    ground_mm: 213.96         # motor axis to ankle pitch axis
+    lateral_foot_mm: 62.17    # foot centre (roll axis) to each rod end, sideways
+    lateral_crank_mm: 62.17   # VERIFY: sideways offset of each crank plane
+    crank_neutral_deg: 90.0   # crank angle from the ground line with the foot flat
+    ground_tilt_deg: 0.0      # VERIFY
+    assembly: crossed         # the coupler crosses the ground line
+    order: roll_then_pitch    # universal joint: roll first
+    crank_sign_left: 1        # VERIFY
+    crank_sign_right: 1       # VERIFY
+
+# -------------------------------------------------------------------------------------
+# MOTORS. Per leg order: hip pitch, hip roll, hip yaw, upper prismatic, knee, lower prismatic,
+# ankle motor on the robot's LEFT, ankle motor on the robot's RIGHT.
+#   role: revolute | prismatic | ankle
+#   positive_direction: cw | ccw  (looking at the motor's output face) - VERIFY every motor
+#   torque_limit: written INTO the motor (limit_torque) = real cap on total torque (PD + ff)
+#   enabled: false  -> ignore this one motor (e.g. not mounted yet)
+# -------------------------------------------------------------------------------------
+motors:
+  # ======================= LEFT LEG (ids 1-8, can1) =======================
+  left_hip_pitch:
+    {bus: left_leg, id: 1, model: RS04, role: revolute, positive_direction: ccw, torque_limit: 40.0, joint: *hip_pitch_joint}
+  left_hip_roll:
+    {bus: left_leg, id: 2, model: RS03, role: revolute, positive_direction: ccw, torque_limit: 20.0, joint: *hip_roll_joint}
+  left_hip_yaw:
+    {bus: left_leg, id: 3, model: RS06, role: revolute, positive_direction: ccw, torque_limit: 11.0, joint: *hip_yaw_joint}
+  left_upperleg_prismatic:
+    # the screw grows when the motor turns NEGATIVE -> positive (= extend) is cw
+    {bus: left_leg, id: 4, model: RS00, role: prismatic, positive_direction: cw, torque_limit: 2.0, prismatic: *leadscrew}
+  left_knee_pitch:
+    {bus: left_leg, id: 5, model: RS04, role: revolute, positive_direction: ccw, torque_limit: 40.0, joint: *knee_joint}
+  left_lowerleg_prismatic:
+    {bus: left_leg, id: 6, model: RS00, role: prismatic, positive_direction: cw, torque_limit: 2.0, prismatic: *leadscrew}
+  left_ankle_motor_left:
+    {bus: left_leg, id: 7, model: RS02, role: ankle, positive_direction: ccw, torque_limit: 6.0}
+  left_ankle_motor_right:
+    {bus: left_leg, id: 8, model: RS02, role: ankle, positive_direction: ccw, torque_limit: 6.0}
+
+  # ======================= RIGHT LEG (ids 9-16, can0) =======================
+  right_hip_pitch:
+    # sim positive = leg back = raw angle going UP (JP, 2026-11-22)
+    {bus: right_leg, id: 9, model: RS04, role: revolute, positive_direction: ccw, torque_limit: 40.0, joint: *hip_pitch_joint}
+  right_hip_roll:
+    # sim positive = raw angle going DOWN (JP, 2026-11-22)
+    {bus: right_leg, id: 10, model: RS03, role: revolute, positive_direction: cw, torque_limit: 20.0, joint: *hip_roll_joint}
+  right_hip_yaw:
+    # sim positive = raw angle going DOWN (JP, 2026-11-22)
+    {bus: right_leg, id: 11, model: RS06, role: revolute, positive_direction: cw, torque_limit: 11.0, joint: *hip_yaw_joint}
+  right_upperleg_prismatic:
+    {bus: right_leg, id: 12, model: RS00, role: prismatic, positive_direction: cw, torque_limit: 2.0, prismatic: *leadscrew}
+  right_knee_pitch:
+    # sim positive = raw angle going DOWN (JP, 2026-11-22)
+    {bus: right_leg, id: 13, model: RS04, role: revolute, positive_direction: cw, torque_limit: 40.0, joint: *knee_joint}
+  right_lowerleg_prismatic:
+    {bus: right_leg, id: 14, model: RS00, role: prismatic, positive_direction: cw, torque_limit: 2.0, prismatic: *leadscrew}
+  right_ankle_motor_left:
+    # OFF until the parallel ankle is mapped to the sim (JP, 2026-11-22): set enabled: true on both
+    {bus: right_leg, id: 15, model: RS02, role: ankle, positive_direction: ccw, torque_limit: 6.0, enabled: false}
+  right_ankle_motor_right:
+    # mirrored: 15 counts UP and 16 counts DOWN for toes down (measured 2026-11-22), so 16 is cw
+    # and both motors now read positive = toes down
+    {bus: right_leg, id: 16, model: RS02, role: ankle, positive_direction: cw, torque_limit: 6.0, enabled: false}
+
+# -------------------------------------------------------------------------------------
+# ANKLES: two motors -> pitch + roll joints.
+#   model: linear (default for first tests) | linkage (exact geometry, needs CAD values)
+#   gain_match: the two motors share one kp/kd; choose which joint's stiffness is matched
+#               exactly at the neutral pose (pitch | roll | mean). The startup log prints the
+#               resulting joint-space gains.
+# -------------------------------------------------------------------------------------
+ankles:
+  left_ankle:
+    motor_left: left_ankle_motor_left
+    motor_right: left_ankle_motor_right
+    pitch_joint: left_ankle_pitch
+    roll_joint: left_ankle_roll
+    pitch: *ankle_pitch_joint
+    roll: *ankle_roll_joint
+    model: linear
+    gain_match: mean
+    linear: *ankle_linear
+    linkage: *ankle_linkage
+  right_ankle:
+    motor_left: right_ankle_motor_left
+    motor_right: right_ankle_motor_right
+    pitch_joint: right_ankle_pitch
+    roll_joint: right_ankle_roll
+    pitch: *ankle_pitch_joint
+    roll: *ankle_roll_joint
+    model: linear
+    gain_match: mean
+    linear: *ankle_linear
+    linkage: *ankle_linkage
+
+# Order of joints in /nova/observations (= policy order). SIM: confirm the exact names/order.
+observation_order:
+  - left_hip_pitch
+  - right_hip_pitch
+  - left_hip_roll
+  - right_hip_roll
+  - left_hip_yaw
+  - right_hip_yaw
+  - left_knee_pitch
+  - right_knee_pitch
+  - left_ankle_roll
+  - right_ankle_roll
+  - left_ankle_pitch
+  - right_ankle_pitch
+  - left_upperleg_prismatic
+  - right_upperleg_prismatic
+  - left_lowerleg_prismatic
+  - right_lowerleg_prismatic

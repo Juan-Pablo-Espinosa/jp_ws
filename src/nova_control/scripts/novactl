@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""novactl - operate the NOVA control node from a terminal.
+
+  novactl status                     mode, every motor's state, joints (refreshes; Ctrl+C to quit)
+  novactl status --once
+  novactl enable | arm | disarm | damp | disable | estop | clear_estop | clear_faults
+  novactl calibrate [joint ...]      DISABLED only: current pose = zero (all joints if none given)
+  novactl prismatic-zero [joint ...] current position = 0 mm (all prismatics if none given)
+  novactl blackbox                   save the last seconds of every joint/motor to
+                                     <state_dir>/blackbox/*.csv (also automatic on every fault)
+  novactl move JOINT VALUE [JOINT VALUE ...] [--rate HZ] [--seconds S]
+        publish targets on /nova/actions (rad for revolute, mm for prismatic).
+        Revolute joints only move when ACTIVE (novactl arm); keep this running - the
+        controller damps after 100 ms without actions. Prismatic joints move in STANDBY too.
+"""
+import argparse
+import math
+import sys
+import time
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from std_srvs.srv import Trigger
+
+from nova_msgs.msg import Actions, Observation
+from nova_msgs.srv import JointNames
+
+TRIGGERS = ['enable', 'arm', 'disarm', 'damp', 'disable', 'estop', 'clear_estop', 'clear_faults',
+            'blackbox']
+
+
+def call(node, srv_type, name, req, timeout=3.0):
+    cli = node.create_client(srv_type, f'/nova/control/{name}')
+    if not cli.wait_for_service(timeout_sec=timeout):
+        print(f'service /nova/control/{name} not available - is nova_control running?')
+        return False
+    fut = cli.call_async(req)
+    rclpy.spin_until_future_complete(node, fut, timeout_sec=timeout)
+    if not fut.done():
+        print('no answer')
+        return False
+    res = fut.result()
+    print(('OK: ' if res.success else 'REFUSED: ') + res.message)
+    return res.success
+
+
+def fmt(v, w=8, p=3):
+    return f'{"nan":>{w}}' if v is None or (isinstance(v, float) and math.isnan(v)) else f'{v:{w}.{p}f}'
+
+
+def status(node, once):
+    latest = {}
+    qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
+
+    def cb(m):
+        if m.source == 'motors':
+            latest['m'] = m
+    node.create_subscription(Observation, '/nova/observations', cb, qos)
+    try:
+        while rclpy.ok():
+            t0 = time.time()
+            while time.time() - t0 < 0.5:
+                rclpy.spin_once(node, timeout_sec=0.05)
+            m = latest.get('m')
+            if not once:
+                print('\033[2J\033[H', end='')
+            if m is None:
+                print('waiting for /nova/observations ...')
+            else:
+                print(f'mode: {m.controller_mode}    last event: {m.last_event}\n')
+                print(f'{"motor":28s} {"bus":10s} id  model on  en mode flt  pos_raw    temp  age_ms')
+                for mo in m.motors:
+                    print(f'{mo.name:28s} {mo.bus:10s} {mo.can_id:2d}  {mo.model:5s} '
+                          f'{"Y" if mo.online else "-"}   {"Y" if mo.enabled else "-"}  '
+                          f'{mo.mode:3d} {mo.fault_flags:3d} {fmt(mo.position)} {fmt(mo.temperature, 6, 1)} '
+                          f'{fmt(mo.feedback_age_ms, 7, 1)}')
+                print(f'\n{"joint":28s} {"pos":>8s} {"vel":>8s} {"effort":>8s} {"target":>8s} valid')
+                for j in m.joints:
+                    unit = 'mm' if j.type == j.TYPE_PRISMATIC else 'rad'
+                    print(f'{j.name:28s} {fmt(j.position)} {fmt(j.velocity)} {fmt(j.effort)} '
+                          f'{fmt(j.target)} {"yes" if j.valid else "NO"}  [{unit}]')
+                print('\nper-motor explanations: ros2 topic echo /diagnostics')
+            if once and m is not None:
+                return
+    except KeyboardInterrupt:
+        pass
+
+
+def move(node, pairs, rate, seconds):
+    if len(pairs) % 2:
+        print('give JOINT VALUE pairs')
+        return
+    names = pairs[0::2]
+    values = [float(v) for v in pairs[1::2]]
+    qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
+    pub = node.create_publisher(Actions, '/nova/actions', qos)
+    print(f'publishing {dict(zip(names, values))} at {rate} Hz '
+          f'({"until Ctrl+C" if seconds <= 0 else f"for {seconds} s"})')
+    t0 = time.time()
+    try:
+        while rclpy.ok() and (seconds <= 0 or time.time() - t0 < seconds):
+            msg = Actions()
+            msg.header.stamp = node.get_clock().now().to_msg()
+            msg.name = names
+            msg.position = values
+            pub.publish(msg)
+            time.sleep(1.0 / rate)
+    except KeyboardInterrupt:
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('command')
+    ap.add_argument('args', nargs='*')
+    ap.add_argument('--once', action='store_true')
+    ap.add_argument('--rate', type=float, default=50.0)
+    ap.add_argument('--seconds', type=float, default=0.0)
+    a = ap.parse_args()
+    rclpy.init()
+    node = Node('novactl')
+    ok = True
+    try:
+        if a.command in TRIGGERS:
+            ok = call(node, Trigger, a.command, Trigger.Request())
+        elif a.command in ('calibrate', 'prismatic-zero'):
+            req = JointNames.Request()
+            req.names = a.args
+            srv = 'calibrate_zero' if a.command == 'calibrate' else 'prismatic_set_zero'
+            ok = call(node, JointNames, srv, req)
+        elif a.command == 'status':
+            status(node, a.once)
+        elif a.command == 'move':
+            move(node, a.args, a.rate, a.seconds)
+        else:
+            print(__doc__)
+            ok = False
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Print the URDF (with its <ros2_control> block) for NOVA, generated from THE robot file.
+
+    nova_description [config.yaml] [--auto-arm true|false] [--controllers]
+
+Every joint, its type, limits and order come from nova_robot.yaml, so there is still exactly
+one file to edit. The kinematic tree is a placeholder (every joint hangs from base_link):
+ros2_control only needs the <ros2_control> block. Replace it with the real URDF later by
+pasting the printed <ros2_control> block into it.
+
+--controllers prints the position_controller joint list (yaml) instead.
+"""
+import argparse
+import math
+import os
+import sys
+from xml.sax.saxutils import quoteattr
+
+import yaml
+
+DEFAULT_CONFIG = os.path.expanduser('~/jp_ws/src/nova_control/config/nova_robot.yaml')
+
+
+def revolute_limits(cfg, name):
+    """(min, max) rad: measured_ranges_deg around the calibrated zero, like the controller."""
+    m = cfg['motors'][name]
+    j = m['joint']
+    ranges = cfg.get('measured_ranges_deg') or {}
+    try:
+        with open(os.path.expanduser(cfg['robot']['calibration_file'])) as f:
+            zero = ((yaml.safe_load(f) or {}).get('zero_offsets') or {}).get(name)
+    except OSError:
+        zero = None
+    if not ranges.get(name) or zero is None:
+        return j['min'], j['max']
+    lo, hi = sorted(math.radians(x) for x in ranges[name])
+    margin = math.radians(ranges.get('margin', 6.0))
+    z = (lo + hi) / 2 + math.remainder(zero - (lo + hi) / 2, 2 * math.pi)
+    if not lo <= z <= hi:            # the controller refuses to enable this joint
+        return j['min'], j['max']
+    lo, hi = lo + margin - z, hi - margin - z
+    if m['positive_direction'] != cfg['robot']['motor_native_positive']:
+        lo, hi = -hi, -lo
+    return max(lo, j['min']), min(hi, j['max'])
+
+
+def load(path):
+    with open(os.path.expanduser(path)) as f:
+        cfg = yaml.safe_load(f)
+    joints = []  # (name, type, lower, upper, effort, velocity)
+    motors = cfg['motors']
+    ankles = cfg.get('ankles', {}) or {}
+    by_name = {}
+    for name, m in motors.items():
+        role = m['role']
+        if role == 'revolute':
+            j = m['joint']
+            lo, hi = revolute_limits(cfg, name)
+            by_name[name] = (name, 'revolute', lo, hi, m['torque_limit'], j['max_rate'])
+        elif role == 'prismatic':
+            p = m['prismatic']
+            # interfaces are SI: metres
+            by_name[name] = (name, 'prismatic', p['min_mm'] / 1000.0, p['max_mm'] / 1000.0,
+                             m['torque_limit'], p['max_speed_mm_s'] / 1000.0)
+    for a in ankles.values():
+        t = 2.0 * min(motors[a['motor_left']]['torque_limit'], motors[a['motor_right']]['torque_limit'])
+        for key in ('pitch', 'roll'):
+            j = a[key]
+            n = a[key + '_joint']
+            by_name[n] = (n, 'revolute', j['min'], j['max'], t, j['max_rate'])
+    order = cfg.get('observation_order') or list(by_name)
+    missing = [n for n in by_name if n not in order]
+    if missing:
+        sys.exit('nova_description: joints missing from observation_order: %s' % missing)
+    return [by_name[n] for n in order]
+
+
+def urdf(path, auto_arm):
+    joints = load(path)
+    out = ['<?xml version="1.0"?>', '<robot name="nova">', '  <link name="base_link"/>']
+    for n, typ, lo, hi, eff, vel in joints:
+        axis = '0 0 1' if typ == 'prismatic' else '0 1 0'
+        out += ['  <link name=%s/>' % quoteattr(n + '_link'),
+                '  <joint name=%s type="%s">' % (quoteattr(n), typ),
+                '    <parent link="base_link"/><child link=%s/>' % quoteattr(n + '_link'),
+                '    <axis xyz="%s"/>' % axis,
+                '    <limit lower="%.6f" upper="%.6f" effort="%.3f" velocity="%.6f"/>' % (lo, hi, eff, vel),
+                '  </joint>']
+    out += ['  <ros2_control name="nova" type="system">',
+            '    <hardware>',
+            '      <plugin>nova_ros2_control/NovaSystem</plugin>',
+            '      <param name="config_file">%s</param>' % os.path.abspath(os.path.expanduser(path)),
+            '      <param name="auto_arm">%s</param>' % ('true' if auto_arm else 'false'),
+            '    </hardware>']
+    for n, *_ in joints:
+        out += ['    <joint name=%s>' % quoteattr(n),
+                '      <command_interface name="position"/>',
+                '      <state_interface name="position"/>',
+                '      <state_interface name="velocity"/>',
+                '      <state_interface name="effort"/>',
+                '    </joint>']
+    out += ['    <gpio name="nova_status">',
+            '      <state_interface name="mode"/>',
+            '      <state_interface name="estop"/>',
+            '      <state_interface name="motors_enabled"/>',
+            '      <state_interface name="motors_faulted"/>',
+            '    </gpio>',
+            '  </ros2_control>',
+            '</robot>']
+    return '\n'.join(out)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('config', nargs='?', default=DEFAULT_CONFIG)
+    ap.add_argument('--auto-arm', default='true')
+    ap.add_argument('--controllers', action='store_true')
+    a = ap.parse_args()
+    if a.controllers:
+        print('joints: [%s]' % ', '.join(j[0] for j in load(a.config)))
+        return
+    print(urdf(a.config, a.auto_arm.lower() in ('1', 'true', 'yes')))
+
+
+if __name__ == '__main__':
+    main()

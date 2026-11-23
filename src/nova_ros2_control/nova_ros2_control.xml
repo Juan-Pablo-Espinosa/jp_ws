@@ -1,0 +1,6 @@
+<library path="nova_ros2_control">
+  <class name="nova_ros2_control/NovaSystem" type="nova_ros2_control::NovaSystem"
+         base_class_type="hardware_interface::SystemInterface">
+    <description>NOVA lower body (RobStride over two CAN buses) on top of nova_motor_core.</description>
+  </class>
+</library>

@@ -1,0 +1,8 @@
+build/
+install/
+log/
+state/
+*.pyc
+__pycache__/
+# vendor PDFs, large and not ours to redistribute
+docs/manuals/

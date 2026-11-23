@@ -1,0 +1,23 @@
+# NOVA joint zero calibration.
+# Value = raw motor angle (rad, motor frame) at joint zero (revolute) or at the flat-foot
+# neutral pose (ankle motors). null = NOT calibrated -> that joint refuses to enable.
+#
+# Fill it with:   novactl calibrate              (all joints, robot held in the zero pose)
+#                 novactl calibrate right_knee_pitch
+# The motors were zeroed with motor_studio at (hopefully) the joint zero pose; if you trust
+# that, you may write 0.0 by hand - the node still checks every joint is inside its range.
+# Right leg 2026-11-22: APPROXIMATE, posed by eye from a read_leg.py screen (no jig). Redo with a
+# zeroing jig before trusting any joint angle to better than several degrees.
+zero_offsets:
+  left_hip_pitch: null
+  left_hip_roll: null
+  left_hip_yaw: null
+  left_knee_pitch: null
+  left_ankle_motor_left: null
+  left_ankle_motor_right: null
+  right_hip_pitch: 1.5795
+  right_hip_roll: 0.5089
+  right_hip_yaw: 3.0967
+  right_knee_pitch: 1.8239
+  right_ankle_motor_left: 1.5523
+  right_ankle_motor_right: 4.7957

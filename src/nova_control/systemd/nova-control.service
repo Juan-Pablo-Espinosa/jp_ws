@@ -1,0 +1,25 @@
+[Unit]
+Description=NOVA lower-body control node (200 Hz, RobStride over CAN)
+After=nova-can.service
+Requires=nova-can.service
+
+[Service]
+Type=simple
+User=__USER__
+Environment=HOME=/home/__USER__
+Environment=ROS_DOMAIN_ID=0
+# real-time permissions for the control thread
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+ExecStart=/bin/bash -c '\
+  source /opt/ros/jazzy/setup.bash && \
+  source __WS__/install/setup.bash && \
+  exec ros2 launch nova_control nova_control.launch.py'
+# The node stops every motor in shutdown(); give it time.
+KillSignal=SIGINT
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+[Unit]
+Description=NOVA CAN bring-up (can0 + can1, 1 Mbit/s, automatic bus-off restart)
+After=network.target
+Before=nova-control.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# restart-ms 100: the kernel recovers from BUS-OFF by itself -> the control node never needs sudo.
+ExecStart=/bin/bash -c '\
+  for i in can0 can1; do \
+    ip link set $i down 2>/dev/null || true; \
+    ip link set $i type can bitrate 1000000 restart-ms 100 && \
+    ip link set $i txqueuelen 64 && ip link set $i up; \
+  done'
+
+[Install]
+WantedBy=multi-user.target

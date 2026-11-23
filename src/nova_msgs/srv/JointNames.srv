@@ -1,0 +1,5 @@
+# Apply an operation to the listed joints (empty list = all applicable joints).
+string[] names
+---
+bool success
+string message

@@ -1,0 +1,34 @@
+"""NOVA lower-body control node.
+
+    ros2 launch nova_control nova_control.launch.py
+    ros2 launch nova_control nova_control.launch.py config_file:=/path/to/other.yaml
+
+The default config is the one in the SOURCE tree (~/jp_ws/src/nova_control/config), so edits
+take effect after a restart without rebuilding.
+"""
+import os
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+DEFAULT_CONFIG = os.path.expanduser('~/jp_ws/src/nova_control/config/nova_robot.yaml')
+
+
+def generate_launch_description():
+    return LaunchDescription([
+        DeclareLaunchArgument('config_file', default_value=DEFAULT_CONFIG,
+                              description='robot definition yaml'),
+        Node(
+            package='nova_control',
+            executable='nova_control_node',
+            name='control',
+            namespace='nova',
+            parameters=[{'config_file': LaunchConfiguration('config_file')}],
+            output='screen',
+            emulate_tty=True,
+            # give shutdown() time to send STOP to every motor
+            sigterm_timeout='5',
+        ),
+    ])
