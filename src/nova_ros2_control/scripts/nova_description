@@ -22,7 +22,7 @@ DEFAULT_CONFIG = os.path.expanduser('~/jp_ws/src/nova_control/config/nova_robot.
 
 
 def revolute_limits(cfg, name):
-    """(min, max) rad: measured_ranges_deg around the calibrated zero, like the controller."""
+    """(min, max) rad: measured_ranges_deg around the calibrated zero (the hardware), like the controller."""
     m = cfg['motors'][name]
     j = m['joint']
     ranges = cfg.get('measured_ranges_deg') or {}
@@ -41,7 +41,7 @@ def revolute_limits(cfg, name):
     lo, hi = lo + margin - z, hi - margin - z
     if m['positive_direction'] != cfg['robot']['motor_native_positive']:
         lo, hi = -hi, -lo
-    return max(lo, j['min']), min(hi, j['max'])
+    return lo, hi   # the measured hardware range wins (config min/max only for unmeasured joints)
 
 
 def load(path):
@@ -75,7 +75,7 @@ def load(path):
     return [by_name[n] for n in order]
 
 
-def urdf(path, auto_arm):
+def urdf(path, auto_arm, allow_full=False):
     joints = load(path)
     out = ['<?xml version="1.0"?>', '<robot name="nova">', '  <link name="base_link"/>']
     for n, typ, lo, hi, eff, vel in joints:
@@ -91,6 +91,7 @@ def urdf(path, auto_arm):
             '      <plugin>nova_ros2_control/NovaSystem</plugin>',
             '      <param name="config_file">%s</param>' % os.path.abspath(os.path.expanduser(path)),
             '      <param name="auto_arm">%s</param>' % ('true' if auto_arm else 'false'),
+            '      <param name="allow_full_strength">%s</param>' % ('true' if allow_full else 'false'),
             '    </hardware>']
     for n, *_ in joints:
         out += ['    <joint name=%s>' % quoteattr(n),
@@ -115,11 +116,13 @@ def main():
     ap.add_argument('config', nargs='?', default=DEFAULT_CONFIG)
     ap.add_argument('--auto-arm', default='true')
     ap.add_argument('--controllers', action='store_true')
+    ap.add_argument('--allow-full-strength', action='store_true',
+                    help='let activation use a full_strength config (robot, not bench)')
     a = ap.parse_args()
     if a.controllers:
         print('joints: [%s]' % ', '.join(j[0] for j in load(a.config)))
         return
-    print(urdf(a.config, a.auto_arm.lower() in ('1', 'true', 'yes')))
+    print(urdf(a.config, a.auto_arm.lower() in ('1', 'true', 'yes'), a.allow_full_strength))
 
 
 if __name__ == '__main__':

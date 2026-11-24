@@ -206,6 +206,11 @@ class Controller {
     bool valid = false;
     double requested = NAN;
     double target = NAN;
+    double tvel = 0.0;              // speed of the target (accel-limited), rad/s
+    double prev_req = NAN;          // last requested value seen (jump warning)
+    TimePoint last_jump_warn{};
+    double gv_last = NAN, gv = 0.0;  // speed of the requested target (estimated)
+    TimePoint gv_t{};
     double ss_from = 0.0;
     int track_err_ticks = 0;
     int overspeed_ticks = 0;
@@ -232,6 +237,27 @@ class Controller {
     int stall_ticks = 0;
     double last_bump_theta = NAN;
     TimePoint last_bump{};
+    // remembered angle from a failed homing check: re-checked when the motor's frame changes
+    // again (bench 2026-11-23: first reading after a power cut was a bogus 0, the real one
+    // came 12 ms later). NaN = nothing to re-check.
+    double recheck_theta = NAN;
+    // stuck within settle_mm of its target (friction near the end): counts as arrived and
+    // stops pushing until the target changes (bench 2026-11-23: 0.16 mm short -> was a fault)
+    bool settled = false;
+    double settled_target = NAN;
+    // internal reference: moves to target_mm with limited speed AND acceleration; the motor is
+    // commanded ref_v (feed-forward) + position_gain * (ref - measured), so it does not lag
+    double ref_mm = NAN, ref_v = 0.0;
+    // overloaded (slower than asked): the reference waits; jammed (not moving): this leadscrew
+    // holds instead of pushing - the robot keeps running (bench 2026-11-23: a slow, loaded
+    // screw used to send the WHOLE robot to DAMP)
+    int behind_ticks = 0;
+    TimePoint last_overload_warn{};
+    bool jammed = false;
+    double jam_req = NAN;
+    TimePoint jam_t{};
+    double gv_last = NAN, gv = 0.0;
+    TimePoint gv_t{};
   };
 
   struct PendingRequest {
@@ -275,6 +301,7 @@ class Controller {
   RobotConfig cfg_;             // joint limits in here follow measured_ranges_deg + calibration
   RobotConfig base_cfg_;        // exactly as loaded from the file
   std::vector<CanTransport*> buses_;
+  std::vector<bool> bus_stuck_reported_;
   Calibration cal_;
   double dt_;
 
@@ -287,6 +314,7 @@ class Controller {
 
   RobotMode mode_ = RobotMode::Disabled;
   TimePoint mode_since_{};
+  double soft_start_dur_s_ = 3.0;  // this soft start: longer when a joint starts far away
   bool estop_ = false;
   TimePoint estop_since_{};
   TimePoint last_action_{};

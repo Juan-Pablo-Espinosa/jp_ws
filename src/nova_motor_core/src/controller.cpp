@@ -15,6 +15,59 @@ double ms(TimePoint a, TimePoint b) {
   return std::chrono::duration<double, std::milli>(a - b).count();
 }
 double clampd(double v, double lo, double hi) { return std::min(std::max(v, lo), hi); }
+
+// Passthrough targets may lie far outside the joint range (the sim saturates torque there). Inside
+// the range that is kept exactly; as the joint itself gets within `zone` of a limit, the part of
+// the target beyond that limit fades out, so at the limit nothing pushes further into the
+// hardware stop (and beyond it the target pulls back).
+double softStop(double q_star, double q, double lo, double hi, double zone) {
+  if (!std::isfinite(q)) return clampd(q_star, lo, hi);
+  if (q_star > hi) return hi + (q_star - hi) * clampd((hi - q) / zone, 0.0, 1.0);
+  if (q_star < lo) return lo + (q_star - lo) * clampd((q - lo) / zone, 0.0, 1.0);
+  return q_star;
+}
+
+// Speed of a target that arrives as separate updates (policy at 50 Hz): change / time between
+// changes. A change faster than vmax is a JUMP, not a motion (-> 0, so it gets ramped). No
+// change for 50 ms -> the target stands still.
+double goalVelocity(double goal, TimePoint now, double vmax, double& last, TimePoint& t, double& v) {
+  using namespace std::chrono;
+  if (!std::isfinite(last)) {
+    last = goal;
+    t = now;
+    v = 0.0;
+  } else if (goal != last) {
+    const double dt = duration<double>(now - t).count();
+    const double vi = dt > 1e-3 ? (goal - last) / dt : 0.0;
+    v = (dt < 0.1 && std::abs(vi) <= vmax) ? vi : 0.0;
+    last = goal;
+    t = now;
+  } else if (duration<double>(now - t).count() > 0.05) {
+    v = 0.0;
+  }
+  return v;
+}
+
+// Moves pos (with speed vel) toward goal. goal_v = how fast the goal itself is moving (estimated
+// from the policy's successive targets), so a smoothly moving target is followed WITHOUT lag.
+// Speed <= vmax and acceleration <= amax while it catches up or brakes, and it never goes past
+// the goal: a policy that jumps from 0.1 to 1.5 rad gets a smooth start, a cruise at vmax and a
+// smooth stop at 1.5 instead of a step.
+void rampStep(double goal, double goal_v, double vmax, double amax, double dt, double& pos, double& vel) {
+  const double err = goal - pos;
+  const double adt = amax * dt;
+  // fastest speed from which it can still stop at the goal in whole ticks of dt
+  const double brake = -0.5 * adt + std::sqrt(0.25 * adt * adt + 2.0 * amax * std::abs(err));
+  const double vdes = clampd(goal_v + std::copysign(brake, err), -vmax, vmax);
+  vel += clampd(vdes - vel, -adt, adt);
+  const double next = pos + vel * dt;
+  if ((goal - pos) * (goal - next) <= 0.0) {  // reaches the goal this tick: stay on it
+    pos = goal;
+    vel = clampd(goal_v, -vmax, vmax);
+  } else {
+    pos = next;
+  }
+}
 std::string fmt(double v, int prec = 3) {
   char b[64];
   std::snprintf(b, sizeof(b), "%.*f", prec, v);
@@ -211,7 +264,7 @@ std::vector<std::string> Controller::startupReport() const {
     if (j.kind == JointKind::Revolute && motors_[j.motor].cfg->has_raw_range)
       src = !motors_[j.motor].zero ? "measured_ranges_deg waits for calibration"
             : !motors_[j.motor].range_error.empty() ? "NOT USABLE: zero outside measured_ranges_deg"
-                                                    : "tighter of config and measured_ranges_deg";
+                                                    : "measured_ranges_deg = the hardware";
     out.push_back(j.name + ": limits [" + fmt(j.jp->min) + ", " + fmt(j.jp->max) + "] rad = [" +
                   fmt(j.jp->min * 180.0 / M_PI, 1) + ", " + fmt(j.jp->max * 180.0 / M_PI, 1) + "] deg (" +
                   src + "), default " + fmt(j.jp->default_pos));
@@ -289,6 +342,18 @@ void Controller::event(const std::string& e) {
 void Controller::tick(TimePoint now) {
   ++tick_;
   drain(now);
+  for (size_t b = 0; b < buses_.size(); ++b) {  // report a stuck bus once per episode
+    if (!buses_[b] || !cfg_.buses[b].enabled) continue;
+    if (bus_stuck_reported_.size() < buses_.size()) bus_stuck_reported_.assign(buses_.size(), false);
+    const auto& st = buses_[b]->stats();
+    if (st.tx_stuck_s > 1.0 && !bus_stuck_reported_[b]) {
+      bus_stuck_reported_[b] = true;
+      event("WARNING: CAN TX stuck - " + busStuckHint(buses_[b]->name(), st));
+    } else if (st.tx_stuck_s == 0.0 && bus_stuck_reported_[b]) {
+      bus_stuck_reported_[b] = false;
+      event("CAN " + buses_[b]->name() + " is sending again");
+    }
+  }
   updateLinks(now);
   processRequests(now);
   resolveFrames();
@@ -439,6 +504,9 @@ void Controller::processRequests(TimePoint now) {
 bool Controller::motorUsable(const MotorRt& m, std::string& why) const {
   if (!m.online) {
     why = "offline (no feedback - powered? right bus/id?)";
+    if (m.bus && m.bus->stats().tx_stuck_s > 1.0)
+      why = "offline: nothing sent on its bus for " + fmt(m.bus->stats().tx_stuck_s, 0) + " s - " +
+            busStuckHint(m.bus->name(), m.bus->stats());
     return false;
   }
   if (m.cfg->role != MotorRole::Prismatic && !m.zero) {
@@ -652,8 +720,11 @@ CommandResult Controller::handle(Command c, const std::vector<std::string>& name
           res.message = m.cfg->name + " is offline";
           return res;
         }
-        if (std::abs(m.fb.velocity) > 0.05 || std::abs(p->v_cmd_mm_s) > 0) {
-          res.message = m.cfg->name + " is moving";
+        // The leadscrew is not back-drivable: it only moves when we drive it (v_cmd). The speed
+        // reading is a sanity check only; a still, disabled RS00 reads up to ~0.15 rad/s of
+        // noise (seen on the bench), so the threshold sits well above that. 0.5 rad/s = 0.64 mm/s.
+        if (std::abs(m.fb.velocity) > 0.5 || std::abs(p->v_cmd_mm_s) > 0) {
+          res.message = m.cfg->name + " is moving (" + fmt(m.fb.velocity, 2) + " rad/s)";
           return res;
         }
         todo.push_back(p);
@@ -672,6 +743,11 @@ CommandResult Controller::handle(Command c, const std::vector<std::string>& name
         p->st.theta_abs = m.theta();
         p->st.zero_theta = m.theta();
         p->st.homed = true;
+        p->recheck_theta = NAN;
+        p->settled = false;
+        p->ref_mm = NAN;
+        p->ref_v = 0.0;
+        p->jammed = false;
         p->target_mm = 0.0;
         joints_[p->joint].requested = NAN;
         bumpPrismatic(*p, now);
@@ -731,12 +807,11 @@ void Controller::applyMeasuredRanges() {
     jp = base_cfg_.motors[i].joint;
     double lo, hi;
     if (!m.cfg->has_raw_range || !m.zero || !relative(m, lo, hi, m.range_error)) continue;
-    // whichever is tighter: the config limit (what the sim / policy uses) or the measured range
-    lo = std::max(lo, jp.min);
-    hi = std::min(hi, jp.max);
+    // The MEASURED range (the real hardware stops, minus the margin) is the limit; the config
+    // min/max only apply to joints that were never measured (JP 2026-11-23: limits must come from
+    // the hardware, not from the sim - hip roll / yaw were capped at the sim's +-0.79 rad).
     if (hi - lo < 0.05) {
-      m.range_error = "measured range and config min/max do not overlap: check the zero, the direction "
-                      "and measured_ranges_deg";
+      m.range_error = "measured range minus margin is empty: check measured_ranges_deg and the margin";
       continue;
     }
     jp.min = lo;
@@ -810,14 +885,34 @@ void Controller::resolveFrames() {
           found = true;
         }
       }
+      // Not near its limits: if it is inside the MEASURED mechanical range (the physical stops),
+      // the turn is still unambiguous (range < 2pi). Accept it; the soft start brings it back
+      // slowly from where it is (JP 2026-11-23: start from any pose the leg can physically be in).
+      bool outside_limits = false;
+      if (!found && m.cfg->has_raw_range) {
+        for (int k = -4; k <= 4; ++k) {
+          const double raw = m.cont + kTwoPi * k;
+          if (raw < m.cfg->raw_lo - slack || raw > m.cfg->raw_hi + slack) continue;
+          best_k = k;
+          found = outside_limits = true;
+          break;
+        }
+      }
       if (found) {
         m.frame_offset = kTwoPi * best_k;
         m.frame_valid = true;
         m.frame_error.clear();
+        if (outside_limits) {
+          const double j = m.cfg->sign * (m.cont + kTwoPi * best_k - *m.zero);
+          event(m.cfg->name + ": at " + fmt(j * 180.0 / M_PI, 1) + " deg, outside its limits [" +
+                fmt(jp.min * 180.0 / M_PI, 1) + ", " + fmt(jp.max * 180.0 / M_PI, 1) +
+                "] deg but inside its measured range: the soft start will bring it back slowly");
+        }
       } else if (m.frame_error.empty()) {
         const double j = m.cfg->sign * (std::remainder(m.cont - *m.zero, kTwoPi));
         m.frame_error = "joint position " + fmt(j) + " rad is outside [" + fmt(jp.min) + ", " +
-                        fmt(jp.max) + "] (+-" + fmt(slack) + "): wrong zero/direction or joint out of range";
+                        fmt(jp.max) + "] (+-" + fmt(slack) + "): wrong zero/direction or joint out of range" +
+                        (m.cfg->has_raw_range ? " (also outside measured_ranges_deg)" : "");
         event(m.cfg->name + ": " + m.frame_error);
       }
     } else if (m.cfg->role == MotorRole::Prismatic) {
@@ -832,9 +927,25 @@ void Controller::resolveFrames() {
           event(m.cfg->name + ": motor angle does not match the remembered position (off by " +
                 fmt(theta - p->st.theta_abs) + " rad) -> UNHOMED, run prismatic_set_zero");
           p->st.homed = false;
+          p->recheck_theta = p->st.theta_abs;
           m.frame_offset = 0.0;
         } else {
           m.frame_offset = kTwoPi * k;
+        }
+      } else if (std::isfinite(p->recheck_theta)) {
+        // the frame changed again since the failed check: maybe THIS reading is the real one
+        const double k = std::round((p->recheck_theta - m.cont) / kTwoPi);
+        const double theta = m.cont + kTwoPi * k;
+        if (std::abs(theta - p->recheck_theta) <= 0.6) {
+          event(m.cfg->name + ": motor angle matches the remembered position after all (off by " +
+                fmt(theta - p->recheck_theta) + " rad) -> HOMED again");
+          p->st.homed = true;
+          p->st.theta_abs = theta;
+          p->recheck_theta = NAN;
+          m.frame_offset = kTwoPi * k;
+          bumpPrismatic(*p, Clock::now());
+        } else {
+          m.frame_offset = 0.0;
         }
       } else {
         m.frame_offset = 0.0;
@@ -1035,7 +1146,12 @@ void Controller::safetyChecks(TimePoint now) {
         break;
       }
       const double hm = sf.position_hard_margin;
-      if (j.pos < j.jp->min - hm || j.pos > j.jp->max + hm) {
+      double lo = j.jp->min, hi = j.jp->max;
+      if (mode_ == RobotMode::SoftStart && std::isfinite(j.ss_from)) {
+        lo = std::min(lo, j.ss_from);  // it started out there and is on its way back
+        hi = std::max(hi, j.ss_from);
+      }
+      if (j.pos < lo - hm || j.pos > hi + hm) {
         fault = j.name + " at " + fmt(j.pos) + " rad is outside its range";
         break;
       }
@@ -1048,7 +1164,11 @@ void Controller::safetyChecks(TimePoint now) {
       } else {
         j.overspeed_ticks = 0;
       }
-      if (tracking && j.jp->max_tracking_error > 0 && std::isfinite(j.target)) {
+      // passthrough: a large target-position gap is NORMAL (the policy saturates torque on
+      // purpose), so the tracking check only runs for ramped targets
+      const bool passthrough_now = sf.policy_targets == TargetMode::Passthrough &&
+                                   mode_ == RobotMode::Active && j.kind == JointKind::Revolute;
+      if (tracking && !passthrough_now && j.jp->max_tracking_error > 0 && std::isfinite(j.target)) {
         if (std::abs(j.target - j.pos) > j.jp->max_tracking_error) {
           if (++j.track_err_ticks > track_ticks) {
             fault = j.name + " tracking error " + fmt(j.target - j.pos) + " rad";
@@ -1083,6 +1203,12 @@ void Controller::safetyChecks(TimePoint now) {
 void Controller::setMode(RobotMode m, const std::string& why, TimePoint now) {
   if (m == mode_) return;
   const RobotMode old = mode_;
+  for (auto& j : joints_) {  // a new mode starts the target ramp from rest
+    j.tvel = 0.0;
+    j.prev_req = NAN;
+    j.gv_last = NAN;
+    j.gv = 0.0;
+  }
   if (m == RobotMode::Disabled) {
     for (auto& mt : motors_) {
       if (mt.drive != Drive::Off && mt.bus) mt.bus->send(makeStop(mt.cfg->id, false));
@@ -1242,15 +1368,40 @@ void Controller::runMode(TimePoint now) {
           faultToDamp(j.name + " has no valid position after enable", now);
           return;
         }
-        j.ss_from = clampd(j.pos, j.jp->min, j.jp->max);
+        // start EXACTLY where the joint is (clamping here made the first target jump)
+        j.ss_from = j.pos;
         j.target = j.ss_from;
       }
-      for (auto& p : pris_) p.target_mm = NAN;  // hold (brake) during soft start
-      setMode(RobotMode::SoftStart, "all motors enabled", now);
+      {
+        // smoothstep peaks at 1.5x the average speed: no joint faster than soft_start_max_rate
+        double far = 0.0;
+        std::string far_name;
+        for (const auto& j : joints_) {
+          if (j.kind == JointKind::Prismatic || !jointActive(j) || !std::isfinite(j.ss_from)) continue;
+          const double d = std::abs(j.jp->default_pos - j.ss_from);
+          if (d > far) {
+            far = d;
+            far_name = j.name;
+          }
+        }
+        soft_start_dur_s_ = std::max(sf.soft_start_s, 1.5 * far / sf.soft_start_max_rate);
+        // homed leadscrews go to their default length during the soft start, at their own speed
+        // limits (JP 2026-11-23); an unhomed one holds still
+        for (auto& p : pris_) {
+          const auto& pp = motors_[p.motor].cfg->prismatic;
+          p.target_mm = p.st.homed ? clampd(pp.default_mm, pp.min_mm + pp.target_margin_mm,
+                                            pp.max_mm - pp.target_margin_mm)
+                                   : NAN;
+        }
+        setMode(RobotMode::SoftStart, "all motors enabled; soft start " + fmt(soft_start_dur_s_, 1) +
+                                          " s (largest move " + fmt(far * 180.0 / M_PI, 1) + " deg" +
+                                          (far_name.empty() ? std::string() : ", " + far_name) + ")",
+                now);
+      }
       return;
     }
     case RobotMode::SoftStart: {
-      const double s = clampd(ms(now, mode_since_) / (sf.soft_start_s * 1000.0), 0.0, 1.0);
+      const double s = clampd(ms(now, mode_since_) / (soft_start_dur_s_ * 1000.0), 0.0, 1.0);
       const double a = s * s * (3.0 - 2.0 * s);
       for (auto& j : joints_) {
         if (j.kind == JointKind::Prismatic || !jointActive(j)) continue;
@@ -1270,10 +1421,33 @@ void Controller::runMode(TimePoint now) {
       }
       for (auto& j : joints_) {
         if (j.kind == JointKind::Prismatic || !jointActive(j) || !std::isfinite(j.requested)) continue;
+        if (sf.policy_targets == TargetMode::Passthrough && j.kind == JointKind::Revolute) {
+          // like the training: q* every tick, unclamped (soft stop at the limits only)
+          if (std::isfinite(j.prev_req) && std::abs(j.requested - j.prev_req) > sf.action_jump_warn &&
+              ms(now, j.last_jump_warn) > 1000.0) {
+            j.last_jump_warn = now;
+            event("WARNING: " + j.name + " target jumped " + fmt(j.requested - j.prev_req, 2) +
+                  " rad in one action (policy lag?)");
+          }
+          j.prev_req = j.requested;
+          j.target = softStop(j.requested, j.pos, j.jp->min, j.jp->max, sf.soft_stop_zone);
+          j.tvel = 0.0;
+          continue;
+        }
         const double req = clampd(j.requested, j.jp->min, j.jp->max);
-        const double step = j.jp->max_rate * dt_;
-        if (!std::isfinite(j.target)) j.target = j.valid ? j.pos : req;
-        j.target += clampd(req - j.target, -step, step);
+        if (!std::isfinite(j.target)) {
+          j.target = j.valid ? j.pos : req;
+          j.tvel = 0.0;
+        }
+        if (std::isfinite(j.prev_req) && std::abs(j.requested - j.prev_req) > sf.action_jump_warn &&
+            ms(now, j.last_jump_warn) > 1000.0) {
+          j.last_jump_warn = now;
+          event("WARNING: " + j.name + " target jumped " + fmt(j.requested - j.prev_req, 2) +
+                " rad in one action (policy lag?) - following it at max_rate/max_accel");
+        }
+        j.prev_req = j.requested;
+        const double gv = goalVelocity(req, now, j.jp->max_rate, j.gv_last, j.gv_t, j.gv);
+        rampStep(req, gv, j.jp->max_rate, j.jp->max_accel, dt_, j.target, j.tvel);
       }
       break;
     }
@@ -1298,8 +1472,14 @@ void Controller::runMode(TimePoint now) {
     for (auto& p : pris_) {
       const auto& jt = joints_[p.joint];
       const auto& pp = motors_[p.motor].cfg->prismatic;
-      if (std::isfinite(jt.requested) && p.st.homed)
-        p.target_mm = clampd(jt.requested, pp.min_mm + pp.target_margin_mm, pp.max_mm - pp.target_margin_mm);
+      if (!std::isfinite(jt.requested) || !p.st.homed) continue;
+      const double req = clampd(jt.requested, pp.min_mm + pp.target_margin_mm, pp.max_mm - pp.target_margin_mm);
+      if (p.jammed) {  // holding: try again only for a clearly different target, or after 3 s
+        if (std::abs(req - p.jam_req) <= 1.0 && ms(now, p.jam_t) < 3000.0) continue;
+        p.jammed = false;
+        event(motors_[p.motor].cfg->name + ": trying again after a jam (target " + fmt(req, 1) + " mm)");
+      }
+      p.target_mm = req;
     }
   }
 }
@@ -1393,25 +1573,84 @@ void Controller::computeCommands(TimePoint now) {
     if (m.drive != Drive::On) continue;
     const auto& pp = m.cfg->prismatic;
     double v = 0.0;
-    const bool may_move = (mode_ == RobotMode::Standby || mode_ == RobotMode::Active) &&
+    const bool may_move = (mode_ == RobotMode::SoftStart || mode_ == RobotMode::Standby ||
+                           mode_ == RobotMode::Active) &&
                           p.st.homed && std::isfinite(p.target_mm) && std::isfinite(p.mm);
+    double err = NAN;
+    if (!may_move) {
+      p.ref_mm = p.mm;  // the reference always starts from where the screw IS, at rest
+      p.ref_v = 0.0;
+      p.gv_last = NAN;
+      p.gv = 0.0;
+    }
     if (may_move) {
-      const double err = p.target_mm - p.mm;
-      if (std::abs(err) > pp.deadband_mm) {
+      err = p.target_mm - p.mm;
+      if (!std::isfinite(p.ref_mm)) {
+        p.ref_mm = p.mm;
+        p.ref_v = 0.0;
+      }
+      if (p.settled && (std::abs(p.target_mm - p.settled_target) > pp.deadband_mm ||
+                        std::abs(err) > pp.settle_mm))
+        p.settled = false;  // new target, or it drifted away: drive again
+      // reference: limited speed (slow near the ends) and limited acceleration
+      const bool ref_to_min = p.target_mm < p.ref_mm;
+      double vref = pp.max_speed_mm_s;
+      if ((ref_to_min && p.ref_mm < pp.min_mm + pp.slow_zone_mm) ||
+          (!ref_to_min && p.ref_mm > pp.max_mm - pp.slow_zone_mm))
+        vref = std::min(vref, pp.slow_speed_mm_s);
+      const double gv = goalVelocity(p.target_mm, now, vref, p.gv_last, p.gv_t, p.gv);
+      rampStep(p.target_mm, gv, vref, pp.max_accel_mm_s2, dt_, p.ref_mm, p.ref_v);
+      {
+        const double lead = p.ref_mm - p.mm;
+        if (std::abs(lead) > pp.max_lead_mm) {  // the screw cannot keep up: the reference waits
+          p.ref_mm = p.mm + std::copysign(pp.max_lead_mm, lead);
+          p.ref_v = (std::isfinite(p.mm_s) && p.mm_s * lead > 0) ? p.mm_s : 0.0;
+          if (++p.behind_ticks > static_cast<int>(0.5 * cfg_.rate_hz) && ms(now, p.last_overload_warn) > 2000.0) {
+            p.last_overload_warn = now;
+            event("WARNING: " + m.cfg->name + " overloaded: moving " + fmt(std::abs(p.mm_s), 1) +
+                  " mm/s, slower than asked (torque cap " + fmt(m.cfg->torque_limit, 1) + " Nm) - still going");
+          }
+        } else {
+          p.behind_ticks = 0;
+        }
+      }
+      if (p.settled) {
+        p.ref_mm = p.target_mm;
+        p.ref_v = 0.0;
+      } else if (std::abs(err) > pp.deadband_mm || std::abs(p.ref_v) > 0.0) {
+        // feed-forward (reference speed) + correction: follows a moving target without lag
+        const double e = p.ref_mm - p.mm;
         double vmax = pp.max_speed_mm_s;
-        const bool to_min = err < 0, to_max = err > 0;
-        if ((to_min && p.mm < pp.min_mm + pp.slow_zone_mm) || (to_max && p.mm > pp.max_mm - pp.slow_zone_mm))
+        const bool to_min = (p.ref_v + pp.position_gain * e) < 0;
+        if ((to_min && p.mm < pp.min_mm + pp.slow_zone_mm) || (!to_min && p.mm > pp.max_mm - pp.slow_zone_mm))
           vmax = std::min(vmax, pp.slow_speed_mm_s);
-        v = clampd(pp.position_gain * err, -vmax, vmax);
+        v = clampd(p.ref_v + pp.position_gain * e, -vmax, vmax);
       }
     }
-    // stall detection: told to move, not moving
-    if (std::abs(v) > 0.5 && std::isfinite(p.mm_s) && std::abs(p.mm_s) < 0.2 * std::abs(v)) {
+    // told to move but (almost) not moving: near the target = arrived, else JAMMED -> hold
+    if (std::abs(v) > 0.5 && std::isfinite(p.mm_s) && std::abs(p.mm_s) < pp.jam_speed_mm_s) {
       if (++p.stall_ticks > static_cast<int>(pp.stall_timeout_s * cfg_.rate_hz)) {
-        p.v_cmd_mm_s = 0;
-        faultToDamp(m.cfg->name + " stalled (commanded " + fmt(v, 2) + " mm/s, moving " +
-                        fmt(p.mm_s, 2) + " mm/s)", now);
-        return computeCommands(now);
+        if (std::isfinite(err) && std::abs(err) <= pp.settle_mm) {
+          p.settled = true;  // close enough: stop pushing instead of faulting
+          p.settled_target = p.target_mm;
+          p.stall_ticks = 0;
+          v = 0.0;
+          event(m.cfg->name + " stopped " + fmt(std::abs(err), 2) + " mm from its target (friction): counts as arrived");
+        } else {
+          // Stop pushing (a pinched hand, a collision, a binding screw) but keep the robot
+          // running: putting the whole robot into DAMP would make it fall.
+          event("WARNING: " + m.cfg->name + " jammed at " + fmt(p.mm, 1) + " mm (going to " +
+                fmt(p.target_mm, 1) + " mm, not moving for " + fmt(pp.stall_timeout_s, 1) +
+                " s): holding, not pushing. Retries when the target changes by > 1 mm or after 3 s");
+          p.jammed = true;
+          p.jam_req = p.target_mm;
+          p.jam_t = now;
+          p.target_mm = p.mm;
+          p.ref_mm = p.mm;
+          p.ref_v = 0.0;
+          p.stall_ticks = 0;
+          v = 0.0;
+        }
       }
     } else {
       p.stall_ticks = 0;
@@ -1468,6 +1707,7 @@ void Controller::bookkeepPrismatic(TimePoint now) {
   for (auto& p : pris_) {
     const auto& m = motors_[p.motor];
     if (!m.active || !m.frame_valid || !m.cont_init) continue;
+    if (!p.st.homed && std::isfinite(p.recheck_theta)) continue;  // keep the remembered angle
     p.st.theta_abs = m.theta();
     if (!p.st.homed) continue;
     const double moved = std::abs(p.st.theta_abs - p.last_bump_theta);

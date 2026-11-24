@@ -5,6 +5,8 @@ RobStride MIT mode, owns every safety decision, publishes all motor observations
 joint position targets. The walking policy runs on a Jetson at 50 Hz and talks to this node over
 ROS 2 topics. Independent from `~/gr0x-motor` and `~/gr0x_robot_ws`; do not modify those.
 
+**Learning the system? Start with [`learning/`](learning/README.md)** (7 lessons, exercises with self-checks, a simulator - no robot needed).
+
 **New here? Read [Status and plan](#status-and-plan-2026-11-22) and [Rules for working on
 the hardware](#rules-for-working-on-the-hardware) first.** The rest of this file is reference.
 
@@ -46,33 +48,35 @@ Joint directions follow the sim/URDF (seen from the robot):
 | knee_pitch | knee straightens (bending is negative; 0 = straight) |
 | leadscrews | 0 mm = fully retracted, positive = longer |
 
-## Status and plan (2026-11-22)
+## Status and plan (2026-11-24)
 
 ### Done and verified on the real right leg
 - All 8 right-leg motors answer on can0 (ids 9-16). Feedback is at most 15 ms old, no faults, 27-31 degC.
 - Raw ranges of every revolute motor measured by hand -> `measured_ranges_deg` in the config.
 - Approximate joint zeros (by eye, from a pose photo) in `calibration/calibration.yaml`.
 - Directions set to match the sim.
-- Leadscrews zeroed fully retracted, about 10 mm before the hardware collides.
 - Powered moves of hip pitch, roll, yaw and the knee with `tools/move.py` at the weak, medium and strong levels: they follow commands and respect limits.
-- `tools/slow_test.py` ran a +-5 deg hip yaw sweep cleanly, peak 0.64 Nm.
-- Seen once: at the weak level (sim gains, kp 30), lifting the leg made hip pitch lag 20 deg behind its target, which triggered the tracking-error fault -> DAMP. That is correct behaviour. The fix for test moves is higher stiffness (the medium/strong levels).
+- **Leadscrews (12, 14) working:** zeroed fully retracted, direction fixed (`ccw`), they keep their position across a power cut, and the 3-turn power-off test passed (23.92 / 23.95 mm). Lower leadscrew trimmed -0.5 mm (`tools/leadscrew_trim.py`). `move.py` `all 0` includes them, `grow <mm> <pct>` moves both smoothly with no overshoot.
+- **Soft start from anywhere:** a joint that is off its limits at boot (seen: hip yaw at 57.5 deg) comes back slowly (<= 0.1 rad/s) to the default pose.
+- **CAN watchdog:** `nova-can.service` brings CAN up at boot (restart-ms 100); the node detects a stuck TX (the mcp251xfd driver crash after an e-stop -> only a reboot fixes it).
+- **IsaacLab spec applied** to `nova_robot.yaml`: sim gains, torque caps 120/60/36/17 Nm, default pose, policy targets `passthrough` (like the sim). Leadscrew zero = sim zero, but capped to the hardware (85 mm, never raise it).
+- **Limits come from the hardware, not the sim:** the measured range always wins over config min/max.
+- **Full-strength lock:** `nova_robot.yaml` refuses `enable` unless launched with `allow_full_strength:=true`; bench configs are capped.
+- **Acceleration limits** on bench/ramped targets (no 0.1 -> 90 deg jumps); unnecessary DAMPs removed (a slow or jammed leadscrew holds instead of DAMPing the robot).
+- `tools/bench_check.py`: repeatable PASS/FAIL hardware check (overshoot, final error, settle, torque). In the sim hip yaw overshoots ~1.4 deg on a 5 deg step with the sim gains - to be measured on the real leg.
+- Unit tests: 63, all passing. Course for new people in [`learning/`](learning/README.md).
+- Seen once: at the weak level, lifting the leg made hip pitch lag 20 deg behind its target -> tracking-error fault -> DAMP. Correct behaviour; use medium/strong for test moves.
 
-### Current joint limits (right leg, from the node's startup report)
-hip pitch -84.5..+83.5 deg, hip roll -45.3..+18.2 deg, hip yaw +-45.3 deg, knee -99.5..+0.5 deg.
-Each limit is the tighter of the config min/max and the measured range minus 6 deg of margin.
+### Current joint limits (right leg, from the measured hardware ranges)
+hip pitch -84.5..+83.5 deg, hip roll -94.8..+18.2 deg, hip yaw -131.6..+126.4 deg, knee -99.5..+0.5 deg.
+Each limit is the MEASURED hardware range minus 6 deg of margin (config min/max only for joints never measured).
 
 ### Next steps, in order
-1. **Leadscrews (12, 14).** *Waiting on this now.* A power-cycle test, read-only:
-   1. node off, `python3 tools/read_leg.py --once`;
-   2. e-stop 5 s, release;
-   3. `read_leg.py --once` again;
-   4. compare motors 12 and 14.
-   - Angle unchanged: turn tracking via `state/prismatic_state.yaml` is safe. Run `novactl prismatic-zero` with both leadscrews retracted, add leadscrew moves (mm) to `move.py`, and test 2 / 5 / 10 mm.
-   - Angle lost: build a gentle homing (retract at tiny torque until contact, then zero) that runs at each startup.
+1. **`bench_check.py` on the real leg** with `state/move_weak.yaml`, then medium, then strong. Keep the reports (`state/readings/bench_*`). Check the hip yaw overshoot.
 2. **Ankle (15, 16).**
    - Map the 2-motor parallel ankle to the sim's pitch/roll joints. Needs a photo or sketch of the linkage and the sim's ankle joint definition.
    - Then check directions, measure ranges and enable the motors.
+   - Run the ankle PD in joint space as torque, like the sim (kp 150, kd pitch 4.81 / roll 1.645). Needs the linkage ratios (N_p = 3 / N_r = 1?) confirmed from CAD.
 3. **Exact zeros.** Today's zeros are eyeballed. The policy needs the real zero pose to match the sim closely, so build a zeroing jig or a repeatable procedure, then `novactl calibrate`.
 4. **PD gains vs the sim.**
    - Don't just raise them.
@@ -81,7 +85,7 @@ Each limit is the tighter of the config min/max and the measured range minus 6 d
 5. **Real-time on the Pi.** The startup report says "not real-time, memory not locked". Do the [real-time setup](#real-time-setup-once) and check `/diagnostics` for `realtime: yes` and low wake-up lateness.
 6. **Left leg.** Same steps as the right leg: plug in, enable can1, check communication, measure ranges, set directions, calibrate.
 7. **Policy link from the Jetson.**
-   - Measure the delay from observation to action.
+   - Measure the delay from observation to action: the Jetson must copy the observation `header.stamp` into the action; `/diagnostics` then shows `obs_to_action_latency` (warns above 20 ms).
    - Confirm the observation has everything the policy uses, especially IMU orientation from the sensors node (not verified yet).
    - See `docs/POLICY_PROMPT.md`.
 8. **Before walking.**
@@ -113,7 +117,9 @@ Source the workspace first (`source ~/jp_ws/install/setup.bash`).
 | `read_leg.py [--leg right\|left\|both] [--once]` | live table of raw and joint positions, temperatures, faults; records CSV | no: sends only stop and parameter reads |
 | `check_bus.py` | finds which ids answer on which bus and how reliably | no |
 | `slow_test.py make-config` / `run --joint J --limit 5` | weak sweep of one joint, 0 -> +limit -> -limit -> 0, hold SPACE to move, stops on contact | yes, weak |
-| `move.py make-config`, then `move.py [--speed 10]` | type `knee -10`, `hip_yaw 5`, `all 0`, `show`, `off` | yes |
+| `bench_check.py [--amp 5] [--screw-mm 10] [--joints knee,...]` | safe, repeatable hardware check: small moves around the default pose, measures overshoot / final error / settle time / torque, PASS or FAIL, report in `state/readings/bench_*` | yes, small |
+| `leadscrew_trim.py JOINT MM` | shift a leadscrew's 0 mm point (negative = shorter), node stopped | no |
+| `move.py make-config [--leadscrews]`, then `move.py [--speed 10]` | type `knee -10`, `hip_yaw 5`, `upper 5` (mm), `all 0` (every joint and leadscrew), `grow 40 50` (both leadscrews to 40 mm at 50 % of the level's top speed, smooth, together), `show`, `off` | yes |
 
 `move.py` levels (generated to `state/move_<level>.yaml`, right hip + knee only, rest unpowered;
 edit the `LEVELS` table at the top of `move.py`):
@@ -123,6 +129,13 @@ edit the `LEVELS` table at the top of `move.py`):
 | weak | 12 / 12 / 5 / 8 Nm | kp x1 (sim) | 11 deg/s | 20 deg |
 | medium | 22 / 15 / 7 / 22 Nm | kp x2 | 46 deg/s | 23 deg |
 | strong | 40 / 20 / 11 / 40 Nm | kp x3 | 86 deg/s | 26 deg |
+
+With `--leadscrews` the two right leadscrews are powered too (motor torque cap / top speed:
+weak 0.4 Nm / 5 mm/s, medium 1.0 / 15, strong 2.0 / 30; always 2 mm/s within 3 mm of either end,
+travel 0..85 mm). With an 8 mm lead, 1 Nm is up to ~785 N of push, so start weak. A
+leadscrew that is slower than asked keeps going (warning `overloaded`); one that does not move at all
+for 1 s holds where it is and stops pushing (warning `jammed`) - the robot keeps running. An UNHOMED leadscrew
+never moves: retract it fully, then `novactl prismatic-zero <name>` with the node running.
 
 ```bash
 python3 ~/jp_ws/tools/move.py make-config
@@ -153,6 +166,11 @@ calibrated zero and 6 deg inside both ends, are printed at start-up. No rebuild 
 (If a motor itself is re-zeroed with motor_studio/setzero_test, measure its range again.)
 
 ## Run
+
+**Full strength is locked.** `nova_robot.yaml` has `robot.full_strength: true` (sim torque caps,
+up to 120 N*m): the node refuses `enable` with it unless launched with
+`allow_full_strength:=true` (robot on the ground / in a harness). On the bench always launch a
+config from `tools/move.py make-config` (weak / medium / strong, `full_strength: false`).
 
 **Only one program may talk to the motors.** Stop the others first:
 `sudo systemctl stop gr0x-motor my-robot 2>/dev/null` and close motor_studio. The node detects
@@ -200,6 +218,28 @@ Modes: `DISABLED -> ENABLING -> SOFT_START -> STANDBY <-> ACTIVE`, any fault -> 
 QoS: actions are subscribed best-effort (accepts any publisher); observations are published
 reliable/depth 1 (accepted by both reliable and best-effort subscribers).
 
+## Policy interface (what the Jetson must do)
+
+Matches the IsaacLab training (policy model_4250, spec 2026-11-23):
+* Publish `/nova/actions` at 50 Hz with **joint targets q\* = default + 0.25 * a** (the Jetson
+  applies default and scale). Revolute in rad, leadscrews in **mm** (sim m * 1000; same 0 as the
+  sim, real travel 0..85 mm - sim targets above 85 are cut to 85, never raise that cap).
+* **Copy the `header.stamp` of the `/nova/observations` message the action was computed from into
+  `Actions.header.stamp`.** The node then measures observation -> action latency exactly (same Pi
+  clock) and shows it in `/diagnostics` (`obs_to_action_latency`); above 20 ms (the training
+  budget) it warns.
+* `safety.policy_targets: passthrough`: q\* goes straight to the PD every tick, unclamped and not
+  ramped, exactly like the sim (which saturates torque at the cap). Protection: torque caps
+  (RS04 120, RS03 60, RS06 36, RS02 17 N*m), a **soft stop** (within `soft_stop_zone` of a joint
+  limit the part of q\* beyond it fades out, so nothing pushes into the hardware stop),
+  over-speed / out-of-range faults, `WARNING ... target jumped` for jumps > 0.5 rad. The
+  tracking-error fault is off for passthrough targets (a large gap is normal there).
+  The bench tools generate configs with `limited` (clamped + ramped targets).
+* Gains and default pose in `nova_robot.yaml` are the SIM values; do not tune them on the robot.
+* NOT done yet: ankle PD on the Pi in joint space sending motor torque (spec: N_p = 3, N_r = 1,
+  to be confirmed from CAD; the ankle motors are off until then). IMU / base velocity / the rest
+  of the observation come from the sensors node and the Jetson, not from this node.
+
 ## The config file: `src/nova_control/config/nova_robot.yaml`
 
 Everything about the hardware is in this one file: buses, CAN ids, models, `positive_direction:
@@ -214,13 +254,22 @@ Set `enabled: false` on a bus (or a single motor) to run without it.
   `max_rate` rad/s (default 5 rad/s = 0.1 rad per 50 Hz policy step). A request from 0 to 1.5
   is *followed* at that rate, never jumped to. Target velocity sent to the motor is 0, exactly
   like the sim's PD.
+* **Acceleration**: every target the robot follows (policy actions, `move.py`, leadscrews) speeds
+  up at most `max_accel` (60 rad/s^2 per joint, 100 mm/s^2 per leadscrew) and brakes in time to
+  stop exactly AT the requested position, never past it. A smoothly moving policy target is still
+  followed without lag (its speed is estimated from successive actions); only a jump is ramped.
+  A request that jumps more than `safety.action_jump_warn` (0.5 rad) between two actions is
+  logged (`WARNING: ... target jumped`).
+* **Leadscrews reach what is asked**: the motor is driven with the reference's speed
+  (feed-forward) plus a position correction, so a 20 mm/s moving target is followed within
+  ~0.3 mm instead of trailing it by speed / position_gain (5 mm).
 * **Torque**: `torque_limit` is written *into* each motor (`limit_torque`) and read back, so
   it caps the PD torque too (the old library only clamped the feed-forward term).
 * **Motor watchdog**: `canTimeout` is written into each motor: if the Pi process dies or hangs,
   every motor resets itself after 200 ms.
 * **Action watchdog**: ACTIVE without a new action for 100 ms -> DAMP.
 * **Faults** (motor fault bits, motor left Run mode, lost feedback for 50 ms, over-temperature,
-  joint outside range, tracking error, **over-speed**, leadscrew stall/out of travel, another
+  joint outside range, tracking error, **over-speed**, leadscrew out of travel, another
   program on the bus) -> the **whole robot** goes to DAMP.
 * **Over-speed**: a revolute/ankle joint measured faster than `joint_velocity_limit` (15 rad/s)
   for 15 ms, or any motor whose speed reading is pinned at its model maximum (the reading
@@ -235,6 +284,11 @@ Set `enabled: false` on a bus (or a single motor) to run without it.
   a viscous brake, so the leg sinks slowly instead of dropping or snapping.
 * **Auto-revive**: in DAMP, motors that *faulted* (not lost) are cleared and re-enabled **into
   damping** (up to 5 tries, every 2 s). Going back to stiff control always needs an operator.
+* **Stuck CAN bus**: if the node keeps trying to send and nothing goes out for 1 s, it logs
+  `WARNING: CAN TX stuck`, shows it in `/diagnostics` and as the reason `enable` is refused, and
+  says what to do. After an e-stop on 2026-11-23 the `mcp251xfd` kernel driver crashed
+  (`dmesg`: `BUG! echo_skb ... is occupied`); then even `sudo ip link set can0 down` hangs and only
+  a reboot of the Pi helps. Motors are safe meanwhile: their own CAN watchdog makes them go limp.
 * **Power cut / hardware e-stop**: when every motor stops answering, the node goes to DISABLED and
   does nothing until someone calls `enable` again, even after power returns.
 * **Boot**: motors stay disabled. Joints must be calibrated and inside their range before
@@ -245,16 +299,16 @@ Set `enabled: false` on a bus (or a single motor) to run without it.
 
 ## Leadscrews (prismatic, mm)
 
-* 0 mm = fully retracted, 85 mm max, 8 mm lead -> 10.6 turns. The motor grows turning negative
-  (`positive_direction: cw` with `motor_native_positive: ccw`).
+* 0 mm = fully retracted, 85 mm max, 8 mm lead -> 10.6 turns. Right leg: the screw grows when the motor turns POSITIVE (`ccw`, bench 2026-11-23); left leg not verified yet (still `cw`)
+  (`motor_native_positive: ccw`).
 * Control: position loop on the Pi, velocity loop in the motor (MIT kp = 0). This works for any
-  number of turns. Speed is capped at 5 mm/s, and at 1 mm/s within 3 mm of either end. A stall
-  for 1 s -> fault.
+  number of turns. Speed is capped at 35 mm/s (main config; ~83 % of the RS00's 42 mm/s protocol limit), acceleration 100 mm/s^2, and at 2 mm/s within 3 mm of either end; speed-loop kd 4. The soft start takes every homed leadscrew to `default_mm` (0); joints outside their limits but inside `measured_ranges_deg` come back at most 5.7 deg/s. Slower than asked (load): the reference waits for the screw (`max_lead_mm`), warning `overloaded`. Not moving at all for 1 s while pushing: JAMMED - that leadscrew holds and stops pushing (a pinched hand, a collision), warning `jammed`, retried when the target changes by > 1 mm or after 3 s. Neither sends the robot to DAMP.
 * The multi-turn position is saved atomically to `state/prismatic_state.yaml` whenever it
   changes (fsync + rename, safe against power cuts). At boot, saved turns plus the motor's own
   angle give the position back. The screw is not back-drivable, so this holds; if the angle does
   not match (moved by hand while off) the joint becomes UNHOMED and refuses to move.
 * First time / after UNHOMED: retract fully, then `novactl prismatic-zero`.
+* Fine-tune the 0 mm point (node stopped): `python3 tools/leadscrew_trim.py right_lowerleg_prismatic -0.5` (max 3 mm, keeps a `.before_trim` backup).
 * Limit switches (recommended: one normally-closed switch per limb at the retracted end on Pi
   GPIO) are **not implemented yet**; add them when the hardware exists.
 

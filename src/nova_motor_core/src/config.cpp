@@ -68,6 +68,7 @@ JointParams loadJoint(const YAML::Node& n, const std::string& where) {
   j.kp = finite(req<double>(n, "kp", where), where, "kp");
   j.kd = finite(req<double>(n, "kd", where), where, "kd");
   j.max_rate = finite(req<double>(n, "max_rate", where), where, "max_rate");
+  j.max_accel = opt<double>(n, "max_accel", j.max_accel, where);
   j.damping_kd = finite(req<double>(n, "damping_kd", where), where, "damping_kd");
   j.max_tracking_error = opt<double>(n, "max_tracking_error", 0.0, where);
   if (!(j.min < j.max)) fail(where, "min must be < max");
@@ -76,6 +77,7 @@ JointParams loadJoint(const YAML::Node& n, const std::string& where) {
   if (j.default_pos < j.min || j.default_pos > j.max) fail(where, "default must be inside [min,max]");
   if (j.kp < 0 || j.kd < 0 || j.damping_kd < 0) fail(where, "kp, kd, damping_kd must be >= 0");
   if (j.max_rate <= 0) fail(where, "max_rate must be > 0");
+  if (!(j.max_accel > 0)) fail(where, "max_accel must be > 0");
   if (j.max_tracking_error < 0) fail(where, "max_tracking_error must be >= 0");
   return j;
 }
@@ -87,6 +89,11 @@ PrismaticParams loadPrismatic(const YAML::Node& n, const std::string& where) {
   p.max_mm = req<double>(n, "max_mm", where);
   p.max_speed_mm_s = req<double>(n, "max_speed_mm_s", where);
   p.target_margin_mm = opt<double>(n, "target_margin_mm", p.target_margin_mm, where);
+  p.default_mm = opt<double>(n, "default_mm", p.min_mm, where);
+  p.settle_mm = opt<double>(n, "settle_mm", p.settle_mm, where);
+  p.max_accel_mm_s2 = opt<double>(n, "max_accel_mm_s2", p.max_accel_mm_s2, where);
+  p.max_lead_mm = opt<double>(n, "max_lead_mm", p.max_lead_mm, where);
+  p.jam_speed_mm_s = opt<double>(n, "jam_speed_mm_s", p.jam_speed_mm_s, where);
   p.hard_limit_margin_mm = opt<double>(n, "hard_limit_margin_mm", p.hard_limit_margin_mm, where);
   p.slow_zone_mm = opt<double>(n, "slow_zone_mm", p.slow_zone_mm, where);
   p.slow_speed_mm_s = opt<double>(n, "slow_speed_mm_s", p.slow_speed_mm_s, where);
@@ -98,7 +105,13 @@ PrismaticParams loadPrismatic(const YAML::Node& n, const std::string& where) {
   if (!(p.min_mm < p.max_mm)) fail(where, "min_mm must be < max_mm");
   if (p.max_speed_mm_s <= 0 || p.slow_speed_mm_s <= 0) fail(where, "speeds must be > 0");
   if (p.position_gain <= 0 || p.kd <= 0) fail(where, "position_gain and kd must be > 0");
-  if (2 * p.target_margin_mm >= p.max_mm - p.min_mm) fail(where, "target_margin_mm too large");
+  if (p.target_margin_mm < 0 || 2 * p.target_margin_mm >= p.max_mm - p.min_mm)
+    fail(where, "target_margin_mm must be >= 0 and leave some travel");
+  if (p.default_mm < p.min_mm || p.default_mm > p.max_mm) fail(where, "default_mm must be within [min_mm, max_mm]");
+  if (!(p.max_accel_mm_s2 > 0)) fail(where, "max_accel_mm_s2 must be > 0");
+  if (!(p.max_lead_mm > 0)) fail(where, "max_lead_mm must be > 0");
+  if (!(p.jam_speed_mm_s > 0)) fail(where, "jam_speed_mm_s must be > 0");
+  if (p.settle_mm < p.deadband_mm || p.settle_mm > 2.0) fail(where, "settle_mm must be within [deadband_mm, 2]");
   return p;
 }
 
@@ -146,6 +159,7 @@ RobotConfig loadRobotConfig(const std::string& path) {
   // ---- robot
   const YAML::Node robot = root["robot"];
   c.rate_hz = req<double>(robot, "rate_hz", "robot");
+  c.full_strength = opt<bool>(robot, "full_strength", false, "robot");
   if (c.rate_hz < 50 || c.rate_hz > 1000) fail("robot", "rate_hz must be within 50..1000");
   c.motor_native_positive = req<std::string>(robot, "motor_native_positive", "robot");
   if (c.motor_native_positive != "cw" && c.motor_native_positive != "ccw")
@@ -180,6 +194,12 @@ RobotConfig loadRobotConfig(const std::string& path) {
   if (ota == "damp") sf.on_action_timeout = TimeoutAction::Damp;
   else if (ota == "hold") sf.on_action_timeout = TimeoutAction::Hold;
   else fail("safety", "on_action_timeout must be 'damp' or 'hold'");
+  const std::string pt = opt<std::string>(s, "policy_targets", "limited", "safety");
+  if (pt == "passthrough") sf.policy_targets = TargetMode::Passthrough;
+  else if (pt == "limited") sf.policy_targets = TargetMode::Limited;
+  else fail("safety", "policy_targets must be 'passthrough' or 'limited'");
+  sf.soft_stop_zone = opt<double>(s, "soft_stop_zone", sf.soft_stop_zone, "safety");
+  if (!(sf.soft_stop_zone > 0.0) || sf.soft_stop_zone > 0.5) fail("safety", "soft_stop_zone must be within (0, 0.5] rad");
   sf.motor_can_timeout_ms = opt<double>(s, "motor_can_timeout_ms", sf.motor_can_timeout_ms, "safety");
   sf.feedback_lost_ms = opt<double>(s, "feedback_lost_ms", sf.feedback_lost_ms, "safety");
   sf.offline_after_ms = opt<double>(s, "offline_after_ms", sf.offline_after_ms, "safety");
@@ -188,6 +208,8 @@ RobotConfig loadRobotConfig(const std::string& path) {
       opt<double>(s, "enable_reply_timeout_ms", sf.enable_reply_timeout_ms, "safety");
   sf.enable_retries = opt<int>(s, "enable_retries", sf.enable_retries, "safety");
   sf.soft_start_s = opt<double>(s, "soft_start_s", sf.soft_start_s, "safety");
+  sf.soft_start_max_rate = opt<double>(s, "soft_start_max_rate", sf.soft_start_max_rate, "safety");
+  sf.action_jump_warn = opt<double>(s, "action_jump_warn", sf.action_jump_warn, "safety");
   sf.temperature_warn_c = opt<double>(s, "temperature_warn_c", sf.temperature_warn_c, "safety");
   sf.temperature_fault_c = opt<double>(s, "temperature_fault_c", sf.temperature_fault_c, "safety");
   sf.position_hard_margin =
@@ -216,6 +238,8 @@ RobotConfig loadRobotConfig(const std::string& path) {
     fail("safety", "disabled_poll_hz must be within (0, rate_hz]");
   if (sf.enable_retries < 1) fail("safety", "enable_retries must be >= 1");
   if (sf.soft_start_s < 0.5) fail("safety", "soft_start_s must be >= 0.5");
+  if (sf.soft_start_max_rate <= 0 || sf.soft_start_max_rate > 2.0)
+    fail("safety", "soft_start_max_rate must be within (0, 2] rad/s");
   if (sf.temperature_fault_c <= sf.temperature_warn_c)
     fail("safety", "temperature_fault_c must be > temperature_warn_c");
 

@@ -27,7 +27,10 @@ struct Rig {
     for (auto& m : cfg.motors) {
       m.has_raw_range = false;  // the real robot's ranges: own tests below
       m.enabled = true;         // whatever is switched off on the real robot today
+      m.joint.default_pos = 0.0;  // simple pose for the generic tests (sim pose: own tests)
     }
+    for (auto& a : cfg.ankles) a.pitch.default_pos = a.roll.default_pos = 0.0;
+    cfg.safety.policy_targets = TargetMode::Limited;  // ramp tests; passthrough has its own tests
     for (const auto& m : cfg.motors) {
       FakeBus& bus = m.bus == "left_leg" ? left : right;
       double x0 = revolute_x0;
@@ -96,7 +99,7 @@ TEST(Config, ExampleConfigIsValid) {
   EXPECT_EQ(c.ankles.size(), 2u);
   EXPECT_EQ(c.observation_order.size(), 16u);
   EXPECT_EQ(c.motors[c.findMotor("right_upperleg_prismatic")].id, 12);
-  EXPECT_EQ(c.motors[c.findMotor("right_upperleg_prismatic")].sign, -1);  // grows turning negative
+  EXPECT_EQ(c.motors[c.findMotor("right_upperleg_prismatic")].sign, 1);  // grows turning POSITIVE (bench 2026-11-23)
 }
 
 TEST(Config, RejectsBrokenFile) {
@@ -130,7 +133,7 @@ TEST(Controller, EnableWritesMotorParametersAndSoftStarts) {
   const auto& knee = r.right.motor(13);
   EXPECT_EQ(knee.run_mode, 0);
   EXPECT_EQ(knee.can_timeout, 4000u);  // 200 ms * 20000/s
-  EXPECT_FLOAT_EQ(knee.limit_torque, 40.0f);
+  EXPECT_FLOAT_EQ(knee.limit_torque, 120.0f);  // RS04 cap used by the sim
   EXPECT_EQ(knee.mode, kModeRun);
   // calibrated at x=0.2 -> default 0 -> joint at 0, motor moved back to x=0.2
   EXPECT_NEAR(r.joint("right_knee_pitch").position, 0.0, 0.05);
@@ -142,12 +145,17 @@ TEST(Controller, RateLimitClampAndActionTimeout) {
   r.toStandby();
   ASSERT_TRUE(r.cmd(Command::Arm).ok);
   ASSERT_EQ(r.mode(), RobotMode::Active);
-  // 0 -> 1.0 rad request: target may move only max_rate (5 rad/s) * 5 ms per tick
+  // 0 -> 1.0 rad request: the target speeds up at max_accel up to max_rate (no step)
+  const auto& kp = r.cfg.motors[r.cfg.findMotor("right_knee_pitch")].joint;
   for (int i = 0; i < 20; ++i) {
     r.act("right_knee_pitch", 1.0);
     r.run(1);
   }
-  EXPECT_NEAR(r.joint("right_knee_pitch").target, 20 * 5.0 * 0.005, 0.03);
+  const double ta = kp.max_rate / kp.max_accel, T = 0.1;
+  const double expect = T <= ta ? 0.5 * kp.max_accel * T * T
+                                : 0.5 * kp.max_accel * ta * ta + kp.max_rate * (T - ta);
+  EXPECT_NEAR(r.joint("right_knee_pitch").target, expect, 0.03);
+  EXPECT_LT(r.joint("right_knee_pitch").target, 20 * kp.max_rate * 0.005);  // slower than a plain rate cap
   // out-of-range request is clamped to the joint range
   for (int i = 0; i < 200; ++i) {
     r.act("right_knee_pitch", 5.0);
@@ -231,9 +239,23 @@ TEST(Controller, RevoluteTurnIsResolvedFromPowerOnFrame) {
   EXPECT_NEAR(r.right.motor(9).reported(), 2 * M_PI - 0.5, 1e-3);
   EXPECT_NEAR(r.joint("right_hip_pitch").position, -0.5, 1e-3);
   ASSERT_TRUE(r.cmd(Command::Enable).ok);
-  r.runS(4.0);
+  r.runS(1.5 * 0.5 / r.cfg.safety.soft_start_max_rate + 1.0);  // 0.5 rad at the soft start speed cap
   ASSERT_EQ(r.mode(), RobotMode::Standby) << r.ctl->snapshot().last_event;
   EXPECT_NEAR(r.right.motor(9).x, 0.0, 0.05);  // went to 0, not to 2pi
+}
+
+TEST(Controller, PrismaticZeroIgnoresSpeedNoiseButRefusesRealMotion) {
+  Rig r;  // bench 2026-11-23: still, disabled RS00 read +-0.05..0.14 rad/s -> zero was refused
+  const std::string P = "right_lowerleg_prismatic";
+  r.right.motor(14).v_report_offset = 0.14;
+  r.run(20);
+  auto res = r.cmd(Command::PrismaticSetZero, {P});
+  EXPECT_TRUE(res.ok) << res.message;
+  r.right.motor(14).v_report_offset = 1.0;  // really turning (~1.3 mm/s)
+  r.run(20);
+  res = r.cmd(Command::PrismaticSetZero, {P});
+  EXPECT_FALSE(res.ok);
+  EXPECT_NE(res.message.find("is moving"), std::string::npos) << res.message;
 }
 
 TEST(Controller, PrismaticMultiTurnAndPersistence) {
@@ -251,7 +273,7 @@ TEST(Controller, PrismaticMultiTurnAndPersistence) {
     r.run(1);
   }
   EXPECT_NEAR(r.joint(P).position, 80.0, 0.2);
-  EXPECT_LT(r.right.motor(12).x, 0.1 - 9.5 * 2 * M_PI);  // grew by turning NEGATIVE
+  EXPECT_GT(r.right.motor(12).x, -0.1 + 9.5 * 2 * M_PI);  // grew by turning POSITIVE (right leg, bench 2026-11-23)
   EXPECT_EQ(r.mode(), RobotMode::Standby) << r.ctl->snapshot().last_event;
 
   // "reboot": save state, power-cycle the motors (frame resets to 0..2pi), new controller
@@ -269,6 +291,170 @@ TEST(Controller, PrismaticMultiTurnAndPersistence) {
   EXPECT_NEAR(r.joint(P).position, 80.0, 0.2);
 }
 
+TEST(Controller, PrismaticThreeTurnsSurvivesPowerOffAndSoftStartReturnsItToZero) {
+  // JP's bench plan 2026-11-23: 24 mm = 3 turns, power off, restart -> must know it is at 24
+  Rig r;
+  r.toStandby();
+  const std::string P = "right_upperleg_prismatic";
+  ASSERT_TRUE(r.cmd(Command::PrismaticSetZero, {P}).ok);
+  for (int i = 0; i < 200 * 8; ++i) {
+    if (i % 4 == 0) r.act(P, 24.0);
+    r.run(1);
+  }
+  ASSERT_NEAR(r.joint(P).position, 24.0, 0.1);
+  auto st = r.ctl->snapshot().prismatic;
+  r.ctl->stopAllMotors();
+  for (uint8_t id = 9; id <= 16; ++id) r.right.motor(id).powerOn();  // frame back to 0..2pi
+  for (uint8_t id = 1; id <= 8; ++id) r.left.motor(id).powerOn();
+  Calibration cal;
+  for (const auto& m : r.cfg.motors)
+    if (m.role != MotorRole::Prismatic) cal.zero_offset[m.name] = m.role == MotorRole::Ankle ? 1.57 : 0.2;
+  r.make(cal, st);
+  r.run(20);
+  ASSERT_TRUE(r.joint(P).valid);
+  EXPECT_NEAR(r.joint(P).position, 24.0, 0.1);  // 3 turns remembered, not 0
+  ASSERT_TRUE(r.cmd(Command::Enable).ok) << r.ctl->snapshot().last_event;
+  r.runS(12.0);                                 // soft start: the leadscrew goes home at its speed
+  EXPECT_NE(r.mode(), RobotMode::Damp) << r.ctl->snapshot().last_event;
+  EXPECT_NEAR(r.joint(P).position, 0.0, 0.1);
+}
+
+TEST(Controller, PrismaticStuckJustShortOfTargetCountsAsArrived) {
+  Rig r;
+  r.toStandby();
+  const std::string P = "right_upperleg_prismatic";
+  ASSERT_TRUE(r.cmd(Command::PrismaticSetZero, {P}).ok);
+  for (int i = 0; i < 200 * 4; ++i) {
+    if (i % 4 == 0) r.act(P, 5.0);
+    r.run(1);
+  }
+  ASSERT_NEAR(r.joint(P).position, 5.0, 0.1);
+  // back to 0, but friction holds it 0.16 mm short (bench 2026-11-23)
+  for (int i = 0; i < 200 * 6; ++i) {
+    if (i % 4 == 0) r.act(P, 0.0);
+    if (r.joint(P).position < 0.16) r.right.motor(12).stuck = true;
+    r.run(1);
+  }
+  EXPECT_EQ(r.mode(), RobotMode::Standby) << r.ctl->snapshot().last_event;
+  EXPECT_NEAR(r.joint(P).position, 0.16, 0.06);
+  // a new target drives it again
+  r.right.motor(12).stuck = false;
+  for (int i = 0; i < 200 * 2; ++i) {
+    if (i % 4 == 0) r.act(P, 2.0);
+    r.run(1);
+  }
+  EXPECT_NEAR(r.joint(P).position, 2.0, 0.1);
+}
+
+TEST(Controller, JammedLeadscrewHoldsAndTheRobotKeepsRunning) {
+  Rig r;
+  r.toStandby();
+  const std::string P = "right_upperleg_prismatic";
+  ASSERT_TRUE(r.cmd(Command::PrismaticSetZero, {P}).ok);
+  r.right.motor(12).stuck = true;  // jammed: told to go 5 mm, does not move
+  r.ctl->drainEvents();
+  for (int i = 0; i < 200 * 3; ++i) {
+    if (i % 4 == 0) r.act(P, 5.0);
+    r.run(1);
+  }
+  EXPECT_EQ(r.mode(), RobotMode::Standby) << r.ctl->snapshot().last_event;  // NOT damp
+  bool warned = false;
+  for (const auto& e : r.ctl->drainEvents()) warned |= e.find("jammed") != std::string::npos;
+  EXPECT_TRUE(warned);
+  EXPECT_NEAR(r.right.motor(12).v_cmd, 0.0f, 0.01);  // not pushing any more (0 after 16-bit encoding)
+  // freed, and a clearly different target: it moves again
+  r.right.motor(12).stuck = false;
+  for (int i = 0; i < 200 * 3; ++i) {
+    if (i % 4 == 0) r.act(P, 8.0);
+    r.run(1);
+  }
+  EXPECT_NEAR(r.joint(P).position, 8.0, 0.1);
+}
+
+TEST(Controller, OverloadedLeadscrewIsSlowButNeverFaults) {
+  // bench 2026-11-23: loaded upper screw moved at ~1 mm/s for a 15 mm/s request -> was DAMP
+  Rig r;
+  r.toStandby();
+  const std::string P = "right_upperleg_prismatic";
+  ASSERT_TRUE(r.cmd(Command::PrismaticSetZero, {P}).ok);
+  auto& mot = r.right.motor(12);
+  r.ctl->drainEvents();
+  bool warned = false;
+  for (int i = 0; i < 200 * 12; ++i) {
+    // a load that leaves only a little of the 2 Nm cap for moving (opposes extension)
+    mot.ext_torque = -0.97 * mot.limit_torque * (r.cfg.motors[r.cfg.findMotor(P)].sign);
+    if (i % 4 == 0) r.act(P, 10.0);
+    r.run(1);
+    for (const auto& e : r.ctl->drainEvents()) warned |= e.find("overloaded") != std::string::npos;
+  }
+  EXPECT_EQ(r.mode(), RobotMode::Standby) << r.ctl->snapshot().last_event;
+  EXPECT_TRUE(warned);
+  EXPECT_GT(r.joint(P).position, 2.0);  // it kept going, slowly
+}
+
+TEST(Controller, PolicyJumpIsFollowedWithLimitedSpeedAndAccelerationAndNoOvershoot) {
+  // JP 2026-11-23: "policy lags, then publishes 0.1 and then 90 deg" must not be a step
+  Rig r;
+  // this test is about the TARGET ramp; with the sim's kd 18 the real joint lags a 5 rad/s ramp
+  // by ~1.2 rad, which the lag fault would (rightly) catch
+  for (auto& m : r.cfg.motors) m.joint.max_tracking_error = 0.0;
+  r.make({}, {});
+  r.toStandby();
+  ASSERT_TRUE(r.cmd(Command::Arm).ok);
+  const std::string J = "right_hip_pitch";
+  const auto& jp = r.cfg.motors[r.cfg.findMotor(J)].joint;
+  for (int i = 0; i < 40; ++i) {  // steady policy at 0.1
+    if (i % 4 == 0) { r.act(J, 0.1); for (const auto& n : {"right_hip_roll", "right_hip_yaw", "right_knee_pitch"}) r.act(n, 0.0); }
+    r.run(1);
+  }
+  double last_t = r.joint(J).target, last_v = 0, peak_v = 0, peak_a = 0, highest = -9;
+  r.ctl->drainEvents();
+  for (int i = 0; i < 200 * 2; ++i) {
+    if (i % 4 == 0) r.act(J, 1.5);  // the jump, then held there
+    r.run(1);
+    const double t = r.joint(J).target, v = (t - last_t) / 0.005;
+    peak_v = std::max(peak_v, std::abs(v));
+    peak_a = std::max(peak_a, std::abs(v - last_v) / 0.005);
+    highest = std::max(highest, t);
+    last_t = t;
+    last_v = v;
+  }
+  EXPECT_EQ(r.mode(), RobotMode::Active) << r.ctl->snapshot().last_event;
+  EXPECT_LE(peak_v, jp.max_rate * 1.001);
+  EXPECT_LE(peak_a, jp.max_accel * 1.15);  // the last tick stops exactly on the goal
+  EXPECT_LE(highest, 1.5 + 1e-9);                  // never past the request
+  EXPECT_NEAR(r.joint(J).target, 1.5, 1e-9);
+  bool warned = false;
+  for (const auto& e : r.ctl->drainEvents()) warned |= e.find("target jumped") != std::string::npos;
+  EXPECT_TRUE(warned);
+}
+
+TEST(Controller, PrismaticFollowsAMovingTargetWithoutLagAndStepsWithoutOvershoot) {
+  Rig r;
+  r.toStandby();
+  const std::string P = "right_upperleg_prismatic";
+  ASSERT_TRUE(r.cmd(Command::PrismaticSetZero, {P}).ok);
+  // policy-like: a target moving at 20 mm/s, sent at 50 Hz
+  double worst = 0;
+  for (int i = 0; i < 200 * 3; ++i) {  // starts 5 mm away: ~1 s to catch up, then measured
+    const double t = 5.0 + 20.0 * i * 0.005;
+    if (i % 4 == 0) r.act(P, t);
+    r.run(1);
+    if (i > 300) worst = std::max(worst, std::abs(t - r.joint(P).position));
+  }
+  EXPECT_LT(worst, 1.0) << "lag behind a 20 mm/s target";
+  // a long step: no overshoot
+  double highest = 0;
+  for (int i = 0; i < 200 * 5; ++i) {
+    if (i % 4 == 0) r.act(P, 70.0);
+    r.run(1);
+    highest = std::max(highest, r.joint(P).position);
+  }
+  EXPECT_NEAR(r.joint(P).position, 70.0, 0.1);
+  EXPECT_LE(highest, 70.0 + 0.25);  // sim screw has no friction: the motor coasts ~0.2 mm while braking
+  EXPECT_EQ(r.mode(), RobotMode::Standby) << r.ctl->snapshot().last_event;
+}
+
 TEST(Controller, PrismaticMovedWhileOffBecomesUnhomed) {
   Rig r;
   r.toStandby();
@@ -281,6 +467,50 @@ TEST(Controller, PrismaticMovedWhileOffBecomesUnhomed) {
   r.make({}, st);
   r.run(20);
   EXPECT_FALSE(r.joint(P).valid);
+}
+
+TEST(Controller, PrismaticBogusFirstReadingAfterPowerCutIsRechecked) {
+  // bench 2026-11-23: after an e-stop the first reading was 0, the real angle came 12 ms later
+  Rig r;
+  r.toStandby();
+  const std::string P = "right_upperleg_prismatic";
+  ASSERT_TRUE(r.cmd(Command::PrismaticSetZero, {P}).ok);
+  for (int i = 0; i < 200 * 3; ++i) {
+    if (i % 4 == 0) r.act(P, 3.5);
+    r.run(1);
+  }
+  ASSERT_NEAR(r.joint(P).position, 3.5, 0.2);
+  auto st = r.ctl->snapshot().prismatic;
+  r.ctl->stopAllMotors();
+  for (uint8_t id = 9; id <= 16; ++id) r.right.motor(id).powerOn();
+  r.right.motor(12).pos_report_override = 0.0;  // bogus
+  r.make({}, st);
+  r.run(20);
+  EXPECT_FALSE(r.joint(P).valid);               // mismatch -> UNHOMED for now
+  r.right.motor(12).pos_report_override = NAN;  // the real angle arrives: a jump
+  r.run(20);
+  EXPECT_TRUE(r.joint(P).valid) << r.ctl->snapshot().last_event;
+  EXPECT_NEAR(r.joint(P).position, 3.5, 0.2);
+}
+
+TEST(Controller, StuckCanTxIsReportedWithTheFix) {
+  // bench 2026-11-23: after an e-stop the CAN driver hung; the node only said "offline"
+  Rig r;
+  r.run(20);
+  r.right.tx_jam = true;
+  r.runS(1.5);
+  const auto res = r.cmd(Command::Enable);
+  EXPECT_FALSE(res.ok);
+  EXPECT_NE(res.message.find("nothing sent on its bus"), std::string::npos) << res.message;
+  EXPECT_NE(res.message.find("reboot the Pi"), std::string::npos) << res.message;
+  bool warned = false;
+  for (const auto& e : r.ctl->drainEvents()) warned |= e.find("CAN TX stuck") != std::string::npos;
+  EXPECT_TRUE(warned);
+  r.right.tx_jam = false;
+  r.runS(1.0);
+  bool again = false;
+  for (const auto& e : r.ctl->drainEvents()) again |= e.find("sending again") != std::string::npos;
+  EXPECT_TRUE(again);
 }
 
 TEST(Controller, AnotherProgramOnTheBusIsDetected) {
@@ -309,8 +539,8 @@ TEST(Controller, StatusExplainsProblems) {
 TEST(Controller, OverspeedFaultsToDamp) {
   Rig r;
   r.toStandby();
-  // something drags the knee much harder than its 40 N*m torque cap (wrong direction / runaway)
-  r.right.motor(13).ext_torque = 60.0;  // 20 N*m more than the cap: accelerates
+  // something drags the knee much harder than its torque cap (wrong direction / runaway)
+  r.right.motor(13).ext_torque = r.right.motor(13).limit_torque + 20.0;  // beats the cap: accelerates
   r.run(10);  // 50 ms
   EXPECT_EQ(r.mode(), RobotMode::Damp);
   const std::string ev = r.ctl->snapshot().last_event;
@@ -464,16 +694,22 @@ TEST(MeasuredRanges, LimitsFollowZeroSignAndMargin) {
   EXPECT_NEAR(limitsOf(*r.ctl, "left_knee_pitch").min, r.cfg.motors[r.cfg.findMotor("left_knee_pitch")].joint.min, 1e-9);
 }
 
-TEST(MeasuredRanges, TighterOfConfigAndMeasuredWins) {
+TEST(MeasuredRanges, MeasuredHardwareRangeWinsOverConfig) {
+  // JP 2026-11-23: limits come from the hardware, not from the sim's config values
   Rig r;
   r.cfg.range_margin = 0;
   setRange(r.cfg, "right_hip_yaw", 45, 315);  // wider than the config's +-0.79
   setRange(r.cfg, "right_hip_roll", 160, 270);
   r.make(calZeros(r.cfg, 180 * kD, 1.57), {});
-  EXPECT_NEAR(limitsOf(*r.ctl, "right_hip_yaw").min, -0.79, 1e-9);
-  EXPECT_NEAR(limitsOf(*r.ctl, "right_hip_yaw").max, 0.79, 1e-9);
-  EXPECT_NEAR(limitsOf(*r.ctl, "right_hip_roll").min, -20 * kD, 1e-9);
-  EXPECT_NEAR(limitsOf(*r.ctl, "right_hip_roll").max, 0.79, 1e-9);
+  const double ys = r.cfg.motors[r.cfg.findMotor("right_hip_yaw")].sign;
+  const double rs = r.cfg.motors[r.cfg.findMotor("right_hip_roll")].sign;
+  EXPECT_NEAR(limitsOf(*r.ctl, "right_hip_yaw").min, -135 * kD, 1e-9);
+  EXPECT_NEAR(limitsOf(*r.ctl, "right_hip_yaw").max, 135 * kD, 1e-9);
+  EXPECT_NEAR(limitsOf(*r.ctl, "right_hip_roll").min, (rs > 0 ? -20 : -90) * kD, 1e-9);
+  EXPECT_NEAR(limitsOf(*r.ctl, "right_hip_roll").max, (rs > 0 ? 90 : 20) * kD, 1e-9);
+  (void)ys;
+  // an unmeasured joint keeps the config limits
+  EXPECT_NEAR(limitsOf(*r.ctl, "left_hip_yaw").max, r.cfg.motors[r.cfg.findMotor("left_hip_yaw")].joint.max, 1e-9);
 }
 
 TEST(MeasuredRanges, ZeroOutsideTheRangeRefusesToEnable) {
@@ -502,6 +738,49 @@ TEST(MeasuredRanges, RecalibrationKeepsThePhysicalStopAndTheTargetIsClampedToIt)
   }
   EXPECT_EQ(r.mode(), RobotMode::Active);
   EXPECT_NEAR(r.right.motor(13).x, 54 * kD, 0.05);  // raw: 6 deg before the measured end
+}
+
+TEST(MeasuredRanges, OutsideLimitsButInsideMeasuredRangeComesBackSlowlyWithoutAJump) {
+  // JP 2026-11-23: leg left in an odd pose by hand -> enable must bring it back slowly
+  Rig r;
+  r.cfg.range_margin = 6 * kD;
+  setRange(r.cfg, "right_knee_pitch", -60, 60);  // limits around zero 0: +-54 deg
+  r.make(calZeros(r.cfg, 0.0, 1.57), {});
+  r.right.motor(13).x = 58 * kD;                 // 4 deg past the limit, inside the physical stops
+  r.run(20);
+  const double sgn = r.cfg.motors[r.cfg.findMotor("right_knee_pitch")].sign;
+  ASSERT_TRUE(r.joint("right_knee_pitch").valid);
+  EXPECT_NEAR(r.joint("right_knee_pitch").position, sgn * 58 * kD, 1e-3);
+  ASSERT_TRUE(r.cmd(Command::Enable).ok) << r.ctl->snapshot().last_event;
+  r.run(40);
+  ASSERT_EQ(r.mode(), RobotMode::SoftStart) << r.ctl->snapshot().last_event;
+  const double rate = r.cfg.safety.soft_start_max_rate;
+  double last = r.joint("right_knee_pitch").target, first = last, fastest = 0;
+  EXPECT_NEAR(first, sgn * 58 * kD, 0.01);       // starts where it is: no jump to the limit
+  int ticks = 0;
+  while (r.mode() == RobotMode::SoftStart && ticks < 200 * 40) {
+    r.run(1);
+    ++ticks;
+    const double t = r.joint("right_knee_pitch").target;
+    fastest = std::max(fastest, std::abs(t - last) / 0.005);
+    last = t;
+  }
+  EXPECT_EQ(r.mode(), RobotMode::Standby) << r.ctl->snapshot().last_event;
+  EXPECT_LE(fastest, rate * 1.02);
+  EXPECT_GE(ticks / 200.0, 1.5 * 58 * kD / rate - 0.5);  // ~15 s, not the 3 s minimum
+  EXPECT_NEAR(r.joint("right_knee_pitch").position, 0.0, 0.03);
+}
+
+TEST(MeasuredRanges, OutsideTheMeasuredRangeIsStillRefused) {
+  Rig r;
+  r.cfg.range_margin = 6 * kD;
+  setRange(r.cfg, "right_knee_pitch", -60, 60);
+  r.make(calZeros(r.cfg, 0.0, 1.57), {});
+  r.right.motor(13).x = 90 * kD;  // 30 deg past the physical stop: wrong zero / range / direction
+  r.run(20);
+  const auto res = r.cmd(Command::Enable);
+  EXPECT_FALSE(res.ok);
+  EXPECT_NE(res.message.find("measured_ranges_deg"), std::string::npos) << res.message;
 }
 
 TEST(MeasuredRanges, AnkleLimitsShrinkToFitBothMotorsAndNeverGrow) {
@@ -550,4 +829,45 @@ TEST(PartialRobot, OneLegWithAnkleAndLeadscrewsOffRunsAndOthersAreNeverPowered) 
   for (int id : {12, 14, 15, 16}) EXPECT_EQ(r.right.motor(id).mode, kModeReset) << id;
   for (int id = 1; id <= 8; ++id) EXPECT_EQ(r.left.motor(id).mode, kModeReset) << id;
   for (int id : {9, 10, 11, 13}) EXPECT_EQ(r.right.motor(id).mode, kModeRun) << id;
+}
+
+TEST(Passthrough, PolicyTargetGoesStraightToThePdLikeTheSim) {
+  // IsaacLab spec 2026-11-23: q* = default + 0.25 a, NOT clamped, NOT ramped (hip roll q* reaches
+  // ~2 rad outside the range; the sim saturates torque instead)
+  Rig r;
+  r.cfg.safety.policy_targets = TargetMode::Passthrough;
+  r.make({}, {});
+  r.toStandby();
+  ASSERT_TRUE(r.cmd(Command::Arm).ok);
+  const std::string J = "right_hip_roll";
+  const double hi = limitsOf(*r.ctl, J).max;
+  r.act(J, 0.3);
+  r.run(1);
+  EXPECT_NEAR(r.joint(J).target, 0.3, 1e-9);    // applied in ONE tick: no ramp
+  r.act(J, hi + 1.5);                           // far outside the range
+  r.run(1);
+  EXPECT_GT(r.joint(J).target, hi + 0.5);       // not clamped while the joint is well inside
+  double highest = -9;
+  for (int i = 0; i < 200 * 2; ++i) {
+    if (i % 4 == 0) {
+      r.act(J, hi + 1.5);
+      for (const auto& n : {"right_hip_pitch", "right_hip_yaw", "right_knee_pitch"}) r.act(n, 0.0);
+    }
+    r.run(1);
+    highest = std::max(highest, r.joint(J).position);
+  }
+  // soft stop: driven hard towards the limit, it stops AT the limit, no fault (no tracking fault
+  // although target - position was > 1 rad)
+  EXPECT_EQ(r.mode(), RobotMode::Active) << r.ctl->snapshot().last_event;
+  EXPECT_LE(highest, hi + 0.05);
+  EXPECT_NEAR(r.joint(J).target, hi, 0.02);
+}
+
+TEST(Passthrough, BenchConfigsStillClampAndRamp) {
+  Rig r;  // Rig = limited (what move.py / slow_test generate)
+  r.toStandby();
+  ASSERT_TRUE(r.cmd(Command::Arm).ok);
+  r.act("right_hip_roll", 3.0);
+  r.run(1);
+  EXPECT_LT(std::abs(r.joint("right_hip_roll").target), 0.01);  // ramped, starts slowly
 }

@@ -39,6 +39,8 @@ CallbackReturn NovaSystem::on_init(const hardware_interface::HardwareComponentIn
   config_path_ = expandHome(it->second);
   const auto aa = hp.find("auto_arm");
   auto_arm_ = aa == hp.end() || aa->second == "true" || aa->second == "True" || aa->second == "1";
+  const auto af = hp.find("allow_full_strength");
+  allow_full_strength_ = af != hp.end() && (af->second == "true" || af->second == "True" || af->second == "1");
 
   // Validate the URDF <ros2_control> block against the NOVA config now, so a mismatch is a
   // clear error at load time and never a surprise at activation.
@@ -179,6 +181,11 @@ nova::CommandResult NovaSystem::requestNow(nova::Command c) {
 
 CallbackReturn NovaSystem::on_activate(const rclcpp_lifecycle::State&) {
   if (!ctl_) return CallbackReturn::ERROR;
+  if (cfg_.full_strength && !allow_full_strength_) {
+    RCLCPP_ERROR(get_logger(), "activation refused: %s is a FULL-STRENGTH config; set the hardware "
+                 "parameter allow_full_strength=true (robot, not bench)", config_path_.c_str());
+    return CallbackReturn::FAILURE;
+  }
   const auto r = requestNow(nova::Command::Enable);
   if (!r.ok) {
     RCLCPP_ERROR(get_logger(), "activation refused: %s", r.message.c_str());

@@ -62,7 +62,8 @@ def make_config(leg='right', scale=1.0):
     with open(MAIN) as f:
         c = json.loads(json.dumps(yaml.safe_load(f)))  # json round trip: anchors become separate copies
     c['safety'].update(action_timeout_ms=150, on_action_timeout='damp', soft_start_s=6.0,
-                       joint_velocity_limit=MAX_VELOCITY, auto_revive=False)
+                       joint_velocity_limit=MAX_VELOCITY, auto_revive=False,
+                       policy_targets='limited')   # bench: clamped + ramped targets
     for name, m in c['motors'].items():
         j = base_name(name)
         if m['role'] != 'revolute' or not name.startswith(leg + '_') or j not in TORQUE_CAP:
@@ -71,6 +72,7 @@ def make_config(leg='right', scale=1.0):
         m['torque_limit'] = min(m['torque_limit'], TORQUE_CAP[j] * scale)
         m['joint']['max_rate'] = min(m['joint']['max_rate'], MAX_RATE)
         m['joint']['max_tracking_error'] = min(m['joint'].get('max_tracking_error') or 9, MAX_LAG)
+    c['robot']['full_strength'] = False   # bench config: torque-limited
     for key in [k for k in c if k.startswith('x-')]:
         del c[key]
     os.makedirs(os.path.dirname(WEAK), exist_ok=True)
@@ -353,7 +355,7 @@ def run(a):
             if not ok:
                 powered = False
                 sys.exit(1)
-            if wait_mode(('STANDBY', 'DAMP', 'DISABLED'), 12) != 'STANDBY':
+            if wait_mode(('STANDBY', 'DAMP', 'DISABLED'), 180) != 'STANDBY':  # long soft start possible
                 sys.exit('did not reach STANDBY: %s' % (obs() or [''] * 3)[2])
         powered = True
         o = obs()

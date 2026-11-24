@@ -14,6 +14,12 @@ namespace nova {
 
 enum class MotorRole { Revolute, Prismatic, Ankle };
 enum class TimeoutAction { Damp, Hold };
+// How ACTIVE revolute targets from /nova/actions are applied:
+//   Passthrough: exactly like the IsaacLab training - q* goes straight to the PD every tick (no
+//                clamp to the joint range, no ramp; torque saturates at the cap). Protected by a
+//                soft stop near the joint limits, the torque caps and the jump warning.
+//   Limited:     clamped to the joint range and ramped (max_rate / max_accel). For bench tools.
+enum class TargetMode { Passthrough, Limited };
 enum class GainMatch { Pitch, Roll, Mean };
 
 struct BusConfig {
@@ -28,6 +34,7 @@ struct JointParams {
   double default_pos = 0.0;       // rad, soft-start pose
   double kp = 0.0, kd = 0.0;      // joint-space PD gains (same meaning as the sim)
   double max_rate = 0.0;          // rad/s, max speed at which the TARGET may move (cap, not reject)
+  double max_accel = 60.0;        // rad/s^2, max acceleration of the TARGET (no sudden starts/stops)
   double damping_kd = 0.0;        // joint-space kd used in DAMP mode
   double max_tracking_error = 0;  // rad, |target - measured| that triggers a fault (0 = off)
 };
@@ -36,6 +43,11 @@ struct PrismaticParams {
   double lead_mm = 8.0;            // mm of travel per motor revolution
   double min_mm = 0.0, max_mm = 85.0;
   double target_margin_mm = 0.5;   // targets are clamped to [min+margin, max-margin]
+  double default_mm = 0.0;         // where the soft start takes it (clamped like a target)
+  double settle_mm = 0.3;          // stuck this close to the target -> arrived (no stall fault)
+  double max_accel_mm_s2 = 100.0;  // max acceleration of the internal reference (no sudden starts)
+  double max_lead_mm = 2.0;        // the reference never runs further ahead of the screw (overload)
+  double jam_speed_mm_s = 0.3;     // pushing but slower than this for stall_timeout_s -> jammed
   double hard_limit_margin_mm = 1.5;  // measured beyond [min-this, max+this] -> fault
   double max_speed_mm_s = 5.0;
   double slow_zone_mm = 3.0;       // near either end the speed is limited to slow_speed
@@ -99,6 +111,8 @@ struct AnkleConfig {
 struct SafetyConfig {
   double action_timeout_ms = 100.0;
   TimeoutAction on_action_timeout = TimeoutAction::Damp;
+  TargetMode policy_targets = TargetMode::Limited;
+  double soft_stop_zone = 0.1;  // rad: passthrough targets beyond a limit fade out over this zone
   double motor_can_timeout_ms = 200.0;  // motor-side watchdog (motor resets if the Pi goes silent)
   double feedback_lost_ms = 50.0;       // enabled motor without feedback this long -> fault
   double offline_after_ms = 500.0;      // disabled motor without feedback -> shown offline
@@ -106,6 +120,8 @@ struct SafetyConfig {
   double enable_reply_timeout_ms = 25.0;
   int enable_retries = 3;
   double soft_start_s = 3.0;
+  double soft_start_max_rate = 0.1;     // rad/s: soft start takes longer when a joint is far away
+  double action_jump_warn = 0.5;        // rad: requested target jumped this much between two actions -> warning
   double temperature_warn_c = 70.0;
   double temperature_fault_c = 85.0;
   double position_hard_margin = 0.15;   // rad, measured outside range by more -> fault
@@ -134,6 +150,10 @@ struct RobotConfig {
   double range_margin = 0.0;   // rad kept clear of both ends of every measured range
   std::string config_hash;         // FNV-1a 64 of the file bytes: which config was running
   double rate_hz = 200.0;
+  // true = this config drives the motors at full strength (the real robot). The node then
+  // refuses `enable` unless it was started with allow_full_strength:=true, so a bench session
+  // can never run it by accident. The bench tools generate configs with false.
+  bool full_strength = false;
   std::string motor_native_positive = "ccw";
   std::string state_dir;           // prismatic persistence lives here
   std::string calibration_file;

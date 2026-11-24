@@ -85,6 +85,7 @@ class NovaSystem : public hardware_interface::SystemInterface {
 
   std::string config_path_;
   bool auto_arm_ = true;
+  bool allow_full_strength_ = false;
   nova::RobotConfig cfg_;
   std::string prismatic_file_;
   std::vector<std::unique_ptr<nova::CanTransport>> owned_transports_;

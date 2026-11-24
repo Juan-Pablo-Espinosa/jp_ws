@@ -22,6 +22,10 @@
 
 robot:
   rate_hz: 200
+  # FULL STRENGTH (sim torque caps up to 120 N*m). The node refuses `enable` with this file unless
+  # launched with  allow_full_strength:=true  (robot on the ground / in a harness, not on the bench).
+  # Bench: use the configs from  tools/move.py make-config  (weak / medium / strong).
+  full_strength: true
   # The direction the RobStride firmware calls "positive", seen LOOKING AT THE OUTPUT FACE
   # of the motor. VERIFY ONCE on the bench (see docs/BENCH_TESTS.md test 2): if a motor that
   # you configured as `ccw` turns clockwise when its joint goes positive, change this one line.
@@ -53,7 +57,16 @@ safety:
   disabled_poll_hz: 50          # how often disabled motors are asked for their position
   enable_reply_timeout_ms: 25
   enable_retries: 3
-  soft_start_s: 3.0             # ramp from current pose to default pose
+  soft_start_s: 3.0             # ramp from current pose to default pose (minimum duration)
+  soft_start_max_rate: 0.1      # rad/s (5.7 deg/s): a joint far from the default pose - even outside
+                                # its limits, if inside measured_ranges_deg - comes back this slowly
+  action_jump_warn: 0.5         # rad: a requested target jumping this much between two actions is logged
+  # passthrough = like the IsaacLab training: the policy's q* goes straight to the PD every tick
+  # (no clamp, no ramp; the sim saturates torque instead). Safety: torque caps, soft stop at the
+  # joint limits (soft_stop_zone), over-speed / out-of-range faults, jump warning. The bench
+  # tools generate configs with `limited` (clamped + ramped targets).
+  policy_targets: passthrough
+  soft_stop_zone: 0.1           # rad: within this of a limit, the part of q* beyond it fades to 0
   temperature_warn_c: 70.0      # VERIFY against the motor datasheets
   temperature_fault_c: 85.0     # VERIFY
   position_hard_margin: 0.15    # rad beyond the range (measured) -> fault
@@ -106,35 +119,55 @@ measured_ranges_deg:
 # Reusable blocks (YAML anchors) - change a value here and every joint using it follows.
 # -------------------------------------------------------------------------------------
 x-gains:
-  # Conservative FIRST-TEST gains. SIM: replace with NOVA_REVOLUTE_GAINS from IsaacLab.
-  hip_pitch: &hip_pitch_joint
-    {min: -2.00, max: 2.00, default: 0.0, kp: 30.0, kd: 2.0, max_rate: 5.0, damping_kd: 3.0, max_tracking_error: 0.5}
+  # SIM VALUES (IsaacLab policy model_4250, 2026-11-23): kp/kd and the default pose are exactly
+  # what the policy was trained with. Do NOT tune them on the robot without retraining.
+  # max_rate/max_accel/max_tracking_error only apply to RAMPED targets (policy_targets: limited,
+  # i.e. the bench tools); with passthrough the policy's q* goes straight to the PD like the sim.
+  hip_pitch_l: &hip_pitch_l
+    {min: -2.00, max: 2.00, default: 0.0881, kp: 75.0, kd: 18.04, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5}
+  hip_pitch_r: &hip_pitch_r
+    {min: -2.00, max: 2.00, default: -0.0884, kp: 75.0, kd: 18.04, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5}
   hip_roll: &hip_roll_joint
-    {min: -0.79, max: 0.79, default: 0.0, kp: 30.0, kd: 2.0, max_rate: 5.0, damping_kd: 3.0, max_tracking_error: 0.5}
+    {min: -0.79, max: 0.79, default: 0.0, kp: 35.0, kd: 13.21, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5}
   hip_yaw: &hip_yaw_joint
-    {min: -0.79, max: 0.79, default: 0.0, kp: 20.0, kd: 1.5, max_rate: 5.0, damping_kd: 2.0, max_tracking_error: 0.5}
-  knee: &knee_joint
-    {min: -2.09, max: 2.09, default: 0.0, kp: 30.0, kd: 2.0, max_rate: 5.0, damping_kd: 3.0, max_tracking_error: 0.5}
+    {min: -0.79, max: 0.79, default: 0.0, kp: 35.0, kd: 2.17, max_rate: 5.0, max_accel: 60.0, damping_kd: 2.0, max_tracking_error: 0.5}
+  knee_l: &knee_l
+    {min: -2.09, max: 2.09, default: 0.30, kp: 75.0, kd: 7.05, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5}
+  knee_r: &knee_r
+    {min: -2.09, max: 2.09, default: -0.30, kp: 75.0, kd: 7.05, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5}
   # ANKLE RANGES ARE DELIBERATELY SMALL. With crank 29.2 mm / follower 63.2 mm the linkage
   # can only swing ~0.96 rad of pitch IN TOTAL (shared with roll), far less than the sim's
   # +-0.87 / +-0.44. Measure the real mechanical range (BENCH_TESTS.md test 6) before widening.
-  ankle_pitch: &ankle_pitch_joint
-    {min: -0.30, max: 0.30, default: 0.0, kp: 15.0, kd: 0.8, max_rate: 5.0, damping_kd: 1.0, max_tracking_error: 0.4}
+  # SIM: the ankle PD must run on the Pi in joint space and send motor TORQUE (not done yet:
+  # the ankle is off until the mapping N_p=3 / N_r=1 is confirmed from CAD).
+  ankle_pitch_l: &ankle_pitch_l
+    {min: -0.30, max: 0.30, default: 0.2189, kp: 150.0, kd: 4.81, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.4}
+  ankle_pitch_r: &ankle_pitch_r
+    {min: -0.30, max: 0.30, default: 0.2186, kp: 150.0, kd: 4.81, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.4}
   ankle_roll: &ankle_roll_joint
-    {min: -0.20, max: 0.20, default: 0.0, kp: 15.0, kd: 0.8, max_rate: 5.0, damping_kd: 1.0, max_tracking_error: 0.4}
+    {min: -0.20, max: 0.20, default: 0.0, kp: 150.0, kd: 1.645, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.4}
   leadscrew: &leadscrew
     lead_mm: 8.0              # 8 mm per motor turn, RS00 directly on the screw
     min_mm: 0.0               # 0 = retracted; right leg zeroed ~10 mm before the hardware collides
-    max_mm: 85.0              # 85 / 8 = 10.6 turns
-    target_margin_mm: 0.5     # targets clamped to [0.5, 84.5]
+    max_mm: 85.0              # 85 / 8 = 10.6 turns. HARDWARE cap: fully extended is already close to
+                              # crashing - never raise it (JP). The sim allows 5..95: policy targets >85 are cut to 85.
+    target_margin_mm: 0.0     # targets clamped to [0, 85] (JP 2026-11-23: was 0.5)
+    default_mm: 0.0           # the soft start takes it here (JP 2026-11-23)
     hard_limit_margin_mm: 1.5 # measured outside [-1.5, 86.5] -> fault
-    max_speed_mm_s: 5.0
+    max_speed_mm_s: 35.0      # = the sim's leadscrew rate limit (0.035 m/s); 27.5 rad/s, ~83 % of the RS00 limit. JP 2026-11-23:
+                              # morph in real time. Was 5 -> 8 -> 15. NOT yet verified on the bench above 10.
     slow_zone_mm: 3.0         # within 3 mm of either end...
-    slow_speed_mm_s: 1.0      # ...move at most 1 mm/s
+    slow_speed_mm_s: 2.0      # ...move at most 2 mm/s (JP 2026-11-23: was 1)
     position_gain: 4.0        # 1/s
-    kd: 1.0                   # motor velocity-loop gain (MIT kd, RS00 max 5)
+    kd: 4.0                   # motor velocity-loop gain (MIT kd, RS00 max 5). Push when stuck = kd *
+                              # commanded speed; 1.0 stalled near targets on the bench (2026-11-23)
     deadband_mm: 0.05
     stall_timeout_s: 1.0
+    max_accel_mm_s2: 100.0    # the internal reference speeds up / slows down at most this (0 -> 30 mm/s in 0.3 s)
+    settle_mm: 0.3            # stuck this close to the target (friction) -> arrived, no stall fault
+    max_lead_mm: 2.0          # overloaded (slower than asked): the reference waits for the screw + warning
+    jam_speed_mm_s: 0.3       # pushing but slower than this for stall_timeout_s -> JAMMED: this leadscrew
+                              # holds (stops pushing) + warning; the robot keeps running (no DAMP)
   ankle_linear: &ankle_linear
     # motor_left  = left_pitch  * pitch + left_roll  * roll   (rad, relative to flat foot)
     # motor_right = right_pitch * pitch + right_roll * roll
@@ -170,47 +203,50 @@ x-gains:
 motors:
   # ======================= LEFT LEG (ids 1-8, can1) =======================
   left_hip_pitch:
-    {bus: left_leg, id: 1, model: RS04, role: revolute, positive_direction: ccw, torque_limit: 40.0, joint: *hip_pitch_joint}
+    {bus: left_leg, id: 1, model: RS04, role: revolute, positive_direction: ccw, torque_limit: 120.0, joint: *hip_pitch_l}
   left_hip_roll:
-    {bus: left_leg, id: 2, model: RS03, role: revolute, positive_direction: ccw, torque_limit: 20.0, joint: *hip_roll_joint}
+    {bus: left_leg, id: 2, model: RS03, role: revolute, positive_direction: ccw, torque_limit: 60.0, joint: *hip_roll_joint}
   left_hip_yaw:
-    {bus: left_leg, id: 3, model: RS06, role: revolute, positive_direction: ccw, torque_limit: 11.0, joint: *hip_yaw_joint}
+    {bus: left_leg, id: 3, model: RS06, role: revolute, positive_direction: ccw, torque_limit: 36.0, joint: *hip_yaw_joint}
   left_upperleg_prismatic:
-    # the screw grows when the motor turns NEGATIVE -> positive (= extend) is cw
+    # LEFT leg: the screw grows when the motor turns NEGATIVE -> cw. NOT verified: the right leg turned
+    # out the other way (ccw, bench 2026-11-23). Check the left one the same way before trusting this.
     {bus: left_leg, id: 4, model: RS00, role: prismatic, positive_direction: cw, torque_limit: 2.0, prismatic: *leadscrew}
   left_knee_pitch:
-    {bus: left_leg, id: 5, model: RS04, role: revolute, positive_direction: ccw, torque_limit: 40.0, joint: *knee_joint}
+    {bus: left_leg, id: 5, model: RS04, role: revolute, positive_direction: ccw, torque_limit: 120.0, joint: *knee_l}
   left_lowerleg_prismatic:
     {bus: left_leg, id: 6, model: RS00, role: prismatic, positive_direction: cw, torque_limit: 2.0, prismatic: *leadscrew}
   left_ankle_motor_left:
-    {bus: left_leg, id: 7, model: RS02, role: ankle, positive_direction: ccw, torque_limit: 6.0}
+    {bus: left_leg, id: 7, model: RS02, role: ankle, positive_direction: ccw, torque_limit: 17.0}
   left_ankle_motor_right:
-    {bus: left_leg, id: 8, model: RS02, role: ankle, positive_direction: ccw, torque_limit: 6.0}
+    {bus: left_leg, id: 8, model: RS02, role: ankle, positive_direction: ccw, torque_limit: 17.0}
 
   # ======================= RIGHT LEG (ids 9-16, can0) =======================
   right_hip_pitch:
     # sim positive = leg back = raw angle going UP (JP, 2026-11-22)
-    {bus: right_leg, id: 9, model: RS04, role: revolute, positive_direction: ccw, torque_limit: 40.0, joint: *hip_pitch_joint}
+    {bus: right_leg, id: 9, model: RS04, role: revolute, positive_direction: ccw, torque_limit: 120.0, joint: *hip_pitch_r}
   right_hip_roll:
     # sim positive = raw angle going DOWN (JP, 2026-11-22)
-    {bus: right_leg, id: 10, model: RS03, role: revolute, positive_direction: cw, torque_limit: 20.0, joint: *hip_roll_joint}
+    {bus: right_leg, id: 10, model: RS03, role: revolute, positive_direction: cw, torque_limit: 60.0, joint: *hip_roll_joint}
   right_hip_yaw:
     # sim positive = raw angle going DOWN (JP, 2026-11-22)
-    {bus: right_leg, id: 11, model: RS06, role: revolute, positive_direction: cw, torque_limit: 11.0, joint: *hip_yaw_joint}
+    {bus: right_leg, id: 11, model: RS06, role: revolute, positive_direction: cw, torque_limit: 36.0, joint: *hip_yaw_joint}
   right_upperleg_prismatic:
-    {bus: right_leg, id: 12, model: RS00, role: prismatic, positive_direction: cw, torque_limit: 2.0, prismatic: *leadscrew}
+    # motor turning POSITIVE lengthens it (bench, JP 2026-11-23: with cw, +2 mm shortened it)
+    {bus: right_leg, id: 12, model: RS00, role: prismatic, positive_direction: ccw, torque_limit: 2.0, prismatic: *leadscrew}
   right_knee_pitch:
     # sim positive = raw angle going DOWN (JP, 2026-11-22)
-    {bus: right_leg, id: 13, model: RS04, role: revolute, positive_direction: cw, torque_limit: 40.0, joint: *knee_joint}
+    {bus: right_leg, id: 13, model: RS04, role: revolute, positive_direction: cw, torque_limit: 120.0, joint: *knee_r}
   right_lowerleg_prismatic:
-    {bus: right_leg, id: 14, model: RS00, role: prismatic, positive_direction: cw, torque_limit: 2.0, prismatic: *leadscrew}
+    # motor turning POSITIVE lengthens it (bench, JP 2026-11-23: with cw, +2 mm shortened it)
+    {bus: right_leg, id: 14, model: RS00, role: prismatic, positive_direction: ccw, torque_limit: 2.0, prismatic: *leadscrew}
   right_ankle_motor_left:
     # OFF until the parallel ankle is mapped to the sim (JP, 2026-11-22): set enabled: true on both
-    {bus: right_leg, id: 15, model: RS02, role: ankle, positive_direction: ccw, torque_limit: 6.0, enabled: false}
+    {bus: right_leg, id: 15, model: RS02, role: ankle, positive_direction: ccw, torque_limit: 17.0, enabled: false}
   right_ankle_motor_right:
     # mirrored: 15 counts UP and 16 counts DOWN for toes down (measured 2026-11-22), so 16 is cw
     # and both motors now read positive = toes down
-    {bus: right_leg, id: 16, model: RS02, role: ankle, positive_direction: cw, torque_limit: 6.0, enabled: false}
+    {bus: right_leg, id: 16, model: RS02, role: ankle, positive_direction: cw, torque_limit: 17.0, enabled: false}
 
 # -------------------------------------------------------------------------------------
 # ANKLES: two motors -> pitch + roll joints.
@@ -225,7 +261,7 @@ ankles:
     motor_right: left_ankle_motor_right
     pitch_joint: left_ankle_pitch
     roll_joint: left_ankle_roll
-    pitch: *ankle_pitch_joint
+    pitch: *ankle_pitch_l
     roll: *ankle_roll_joint
     model: linear
     gain_match: mean
@@ -236,7 +272,7 @@ ankles:
     motor_right: right_ankle_motor_right
     pitch_joint: right_ankle_pitch
     roll_joint: right_ankle_roll
-    pitch: *ankle_pitch_joint
+    pitch: *ankle_pitch_r
     roll: *ankle_roll_joint
     model: linear
     gain_match: mean

@@ -47,6 +47,11 @@ std::string makeConfig(bool calibrated) {
   std::filesystem::create_directories(kDir);
   std::string y = slurp(NOVA_EXAMPLE_CONFIG);
   y = std::regex_replace(y, std::regex("enabled: false"), "enabled: true");
+  // generic front-end tests: zero default pose and clamped/ramped targets (the sim pose and the
+  // passthrough mode are tested in nova_motor_core; this front-end only forwards to that core)
+  y = std::regex_replace(y, std::regex("default: -?[0-9.]+,"), "default: 0.0,");
+  y = std::regex_replace(y, std::regex("policy_targets: passthrough"), "policy_targets: limited");
+  y = std::regex_replace(y, std::regex("full_strength: true"), "full_strength: false");
   y = std::regex_replace(y, std::regex("calibration_file: .*"), "calibration_file: " + kDir + "/cal.yaml");
   y = std::regex_replace(y, std::regex("state_dir: .*"), "state_dir: " + kDir + "/state");
   // simulated motors sit at made-up angles: the real robot's measured ranges do not apply

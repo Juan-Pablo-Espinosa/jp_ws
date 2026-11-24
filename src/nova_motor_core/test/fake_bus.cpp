@@ -31,10 +31,11 @@ void FakeBus::reply(uint8_t id, const SimMotor& s) {
   CanFrame f;
   f.id = (static_cast<uint32_t>(kFeedback) << 24) | (static_cast<uint32_t>(s.mode & 3) << 22) |
          (static_cast<uint32_t>(s.faults & 0x3F) << 16) | (static_cast<uint32_t>(id) << 8) | kHostId;
-  const uint16_t p = encodeU16(static_cast<float>(s.reported()), -sp.p_max, sp.p_max);
-  const uint16_t v = encodeU16(static_cast<float>(s.v), -sp.v_max, sp.v_max);
+  const uint16_t p = encodeU16(static_cast<float>(std::isnan(s.pos_report_override) ? s.reported() : s.pos_report_override), -sp.p_max, sp.p_max);
+  const uint16_t v = encodeU16(static_cast<float>(s.v + s.v_report_offset), -sp.v_max, sp.v_max);
   double tau = s.kp * (s.p_cmd - s.reported()) + s.kd * (s.v_cmd - s.v) + s.t_ff;
   if (s.mode != kModeRun) tau = 0;
+  tau = std::max(-static_cast<double>(s.limit_torque), std::min<double>(s.limit_torque, tau));  // report what is APPLIED
   const uint16_t t = encodeU16(static_cast<float>(tau), -sp.t_max, sp.t_max);
   const uint16_t temp = 300;
   f.data[0] = p >> 8; f.data[1] = p & 0xFF;
@@ -48,7 +49,7 @@ bool FakeBus::send(const CanFrame& f) {
   const uint8_t type = frameType(f);
   const uint8_t id = static_cast<uint8_t>(f.id & 0xFF);
   auto it = motors_.find(id);
-  if (it == motors_.end() || !it->second.powered) {
+  if (tx_jam || it == motors_.end() || !it->second.powered) {
     ++stats_.tx_dropped;
     return false;
   }

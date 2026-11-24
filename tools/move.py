@@ -2,17 +2,24 @@
 """Simple mover: type a joint and an angle, the leg goes there slowly.
 
 Step 1, make the configs once (and again after every edit of nova_robot.yaml):
-    python3 ~/jp_ws/tools/move.py make-config
-  -> ~/jp_ws/state/move_<level>.yaml for the levels below (right hip + knee only, rest unpowered)
+    python3 ~/jp_ws/tools/move.py make-config [--leadscrews]
+  -> ~/jp_ws/state/move_<level>.yaml for the levels below: right hip + knee, plus the two right
+     leadscrews with --leadscrews; everything else unpowered
 Step 2, start the node with one level:
     ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/move_medium.yaml
 Step 3:
     python3 ~/jp_ws/tools/move.py [--speed 10]     (deg/s; never faster than the level allows)
 
-Commands (angles in DEGREES, 0 = the calibrated zero pose):
+Commands (angles in DEGREES, 0 = the calibrated zero pose; leadscrews in MM, 0 = retracted):
     knee -10            move right_knee_pitch to -10 deg (any unique part of the name works)
     hip_yaw 5           ...
-    all 0               every joint back to 0
+    upper 5             right upper leadscrew to 5 mm (the node sets its speed, 1 mm/s near the ends)
+    lower 5             right lower leadscrew to 5 mm
+    all 0               EVERY joint back to 0, leadscrews too (all 10 = joints 10 deg, leadscrews 10 mm)
+    home                every joint to its DEFAULT pose (the policy's start pose: knee -17 deg...)
+    grow 40 50          BOTH leadscrews to 40 mm together at 50 % of the top leadscrew speed of the
+                        running config (100 = fastest). Smooth: speeds up, cruises, slows down;
+                        both arrive together, never past the target.
     show                print positions / torques
     off                 motors soft, then off (support the leg first)
     q / Ctrl+C          same as off
@@ -30,6 +37,8 @@ import time
 
 import yaml
 
+GROW_ACCEL = 60.0   # mm/s^2 for 'grow': 0 -> 30 mm/s in 0.5 s, and the same to stop
+
 MAIN = os.path.expanduser('~/jp_ws/src/nova_control/config/nova_robot.yaml')
 STATE = os.path.expanduser('~/jp_ws/state')
 DESCRIPTION = os.path.expanduser('~/jp_ws/src/nova_ros2_control/scripts/nova_description')
@@ -37,27 +46,46 @@ DESCRIPTION = os.path.expanduser('~/jp_ws/src/nova_ros2_control/scripts/nova_des
 # ------------------------------------------------------------------ levels (edit here)
 # torque: cap written into each motor (N*m), never above nova_robot.yaml
 # kp: stiffness multiplier vs nova_robot.yaml (kd grows with sqrt(kp) so damping stays similar).
-#     This is what lets a joint hold the leg's weight without lagging behind.
+#     nova_robot.yaml now has the SIM gains (kp 75 hip pitch / knee), stiff enough to hold the leg,
+#     so every level uses them unchanged (1.0); the levels differ in torque cap and speed.
 # rate: fastest a target may move (rad/s); lag: tracking error that faults to DAMP (rad);
 # vel: joint speed that faults to DAMP (rad/s)
+# screw_torque / screw_speed: leadscrew motor torque cap (N*m) and top speed (mm/s).
+#     8 mm lead: 1 N*m on the screw is up to ~785 N of push (less after screw friction), so the
+#     weak level starts very low. Told to move but not moving for 1 s -> stall fault -> DAMP.
+# screw_kd: leadscrew motor speed-loop gain (N*m per rad/s, RS00 max 5). The push when stuck is
+#     kd * commanded speed, so with kd 1 it never reached the torque cap near a target (bench
+#     2026-11-23: stalled at 0.80 Nm with a 1.0 Nm cap). Higher kd -> the cap is the real limit.
 LEVELS = {
     'weak':   dict(torque={'hip_pitch': 12, 'hip_roll': 12, 'hip_yaw': 5, 'knee_pitch': 8},
-                   kp=1.0, rate=0.2, lag=0.35, vel=1.5),
+                   kp=1.0, rate=0.2, lag=0.35, vel=1.5, screw_torque=0.4, screw_speed=5.0, screw_kd=3.0),
     'medium': dict(torque={'hip_pitch': 22, 'hip_roll': 15, 'hip_yaw': 7, 'knee_pitch': 22},
-                   kp=2.0, rate=0.8, lag=0.40, vel=2.5),
+                   kp=1.0, rate=0.8, lag=0.40, vel=2.5, screw_torque=1.0, screw_speed=15.0, screw_kd=4.0),
     'strong': dict(torque={'hip_pitch': 40, 'hip_roll': 20, 'hip_yaw': 11, 'knee_pitch': 40},
-                   kp=3.0, rate=1.5, lag=0.45, vel=4.0),
+                   kp=1.0, rate=1.5, lag=0.45, vel=4.0, screw_torque=2.0, screw_speed=30.0, screw_kd=5.0),
 }
 
 
-def make_config(level, leg='right'):
+def make_config(level, leg='right', leadscrews=False):
     L = LEVELS[level]
     with open(MAIN) as f:
         c = json.loads(json.dumps(yaml.safe_load(f)))  # json round trip: anchors become copies
     c['safety'].update(action_timeout_ms=150, on_action_timeout='damp', soft_start_s=6.0,
-                       joint_velocity_limit=L['vel'], auto_revive=False)
+                       joint_velocity_limit=L['vel'], auto_revive=False,
+                       policy_targets='limited')   # bench: clamped + ramped targets
     for name, m in c['motors'].items():
         j = name.split('_', 1)[1]
+        if leadscrews and m['role'] == 'prismatic' and name.startswith(leg + '_'):
+            m['torque_limit'] = min(m['torque_limit'], L['screw_torque'])
+            pr = m['prismatic']
+            pr['max_speed_mm_s'] = min(pr['max_speed_mm_s'], L['screw_speed'])
+            pr['slow_speed_mm_s'] = min(pr['slow_speed_mm_s'], pr['max_speed_mm_s'])
+            pr['kd'] = max(pr['kd'], L['screw_kd'])
+            # measured outside [min - this, max + this] -> fault. Wider than nova_robot.yaml (1.5 mm)
+            # so a screw that ended up a few mm below 0 can be driven back; JP's zero is ~10 mm
+            # from the hardware, so -5 mm still leaves ~5 mm.
+            pr['hard_limit_margin_mm'] = max(pr['hard_limit_margin_mm'], 5.0)
+            continue
         if m['role'] != 'revolute' or not name.startswith(leg + '_') or j not in L['torque']:
             m['enabled'] = False
             continue
@@ -67,6 +95,7 @@ def make_config(level, leg='right'):
         jt['kd'] = jt['kd'] * math.sqrt(L['kp'])
         jt['max_rate'] = min(jt['max_rate'], L['rate'])
         jt['max_tracking_error'] = min(jt.get('max_tracking_error') or 9, L['lag'])
+    c['robot']['full_strength'] = False   # bench config: torque-limited
     for key in [k for k in c if k.startswith('x-')]:
         del c[key]
     path = os.path.join(STATE, 'move_%s.yaml' % level)
@@ -94,8 +123,12 @@ def find_config(hash_):
     return None
 
 
+DEFAULTS = {}   # joint -> default pose (rad / mm), filled by joint_limits()
+
+
 def joint_limits(path):
-    """{joint: (lo, hi, max_rate)} rad, exactly as the node clamps (same code as nova_description)."""
+    """{joint: (lo, hi, max_rate)} exactly as the node clamps (same code as nova_description).
+    Revolute in rad, rad/s; prismatic in mm, mm/s (names ending in _prismatic)."""
     desc = importlib.machinery.SourceFileLoader('nova_description', DESCRIPTION).load_module()
     with open(path) as f:
         c = yaml.safe_load(f)
@@ -104,7 +137,42 @@ def joint_limits(path):
         if m['role'] == 'revolute' and m.get('enabled') is not False:
             lo, hi = desc.revolute_limits(c, name)
             out[name] = (lo, hi, m['joint']['max_rate'])
+            DEFAULTS[name] = m['joint'].get('default', 0.0)
+        elif m['role'] == 'prismatic' and m.get('enabled') is not False:
+            pr = m['prismatic']
+            out[name] = (pr['min_mm'] + pr['target_margin_mm'], pr['max_mm'] - pr['target_margin_mm'],
+                         pr['max_speed_mm_s'])
+            DEFAULTS[name] = pr.get('default_mm', pr['min_mm'])
     return out
+
+
+def is_screw(name):
+    return name.endswith('_prismatic')
+
+
+def grow_profile(dist, v, a):
+    """Trapezoid: accelerate at a, cruise at v, decelerate at a. Returns (s(t) in 0..1, duration)."""
+    if dist >= v * v / a:
+        ta = v / a
+        dur = dist / v + ta
+    else:                     # too short to reach v: triangle
+        ta = math.sqrt(dist / a)
+        v = a * ta
+        dur = 2 * ta
+
+    def s(t):
+        if t <= 0:
+            return 0.0
+        if t >= dur:
+            return 1.0
+        if t < ta:
+            p = 0.5 * a * t * t
+        elif t > dur - ta:
+            p = dist - 0.5 * a * (dur - t) ** 2
+        else:
+            p = 0.5 * a * ta * ta + v * (t - ta)
+        return p / dist
+    return s, dur
 
 
 
@@ -112,16 +180,24 @@ def joint_limits(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('cmd', nargs='?', choices=['make-config'], help='write the level configs')
-    ap.add_argument('--speed', type=float, default=10.0, help='deg/s')
+    ap.add_argument('--speed', type=float, default=10.0, help='deg/s (rotary joints)')
+    ap.add_argument('--leadscrews', action='store_true', help='make-config: also power the two right leadscrews')
+    ap.add_argument('--stale-ok', action='store_true',
+                    help='run even if nova_robot.yaml changed after make-config (only to undo a move made with the old config)')
     a = ap.parse_args()
     if a.cmd == 'make-config':
         for level in LEVELS:
-            path, c = make_config(level)
+            path, c = make_config(level, leadscrews=a.leadscrews)
             print(path)
             for n, m in c['motors'].items():
-                if m.get('enabled') is not False:
+                if m.get('enabled') is not False and m['role'] == 'prismatic':
+                    pr = m['prismatic']
+                    print('  %-24s torque %4.1f Nm  kd %.1f  max %.1f mm/s (%.1f near the ends)  travel %.1f..%.1f mm'
+                          % (n, m['torque_limit'], pr['kd'], pr['max_speed_mm_s'], pr['slow_speed_mm_s'],
+                             pr['min_mm'] + pr['target_margin_mm'], pr['max_mm'] - pr['target_margin_mm']))
+                elif m.get('enabled') is not False:
                     j = m['joint']
-                    print('  %-18s torque %4.1f Nm  kp %5.1f  kd %4.2f  max %3.0f deg/s  lag fault %2.0f deg'
+                    print('  %-24s torque %4.1f Nm  kp %5.1f  kd %4.2f  max %3.0f deg/s  lag fault %2.0f deg'
                           % (n, m['torque_limit'], j['kp'], j['kd'], math.degrees(j['max_rate']),
                              math.degrees(j['max_tracking_error'])))
         print('start the node with one of them, e.g.\n  ros2 launch nova_control nova_control.launch.py '
@@ -135,7 +211,7 @@ def main():
     from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
     from std_srvs.srv import Trigger
 
-    rclpy.init()
+    rclpy.init(signal_handler_options=rclpy.signals.SignalHandlerOptions.NO)  # Ctrl+C -> our cleanup
     node = Node('nova_move')
     be = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
     lock = threading.Lock()
@@ -172,6 +248,7 @@ def main():
     spinner.start()
 
     goal, cmd = {}, {}          # rad: where we want to go / what we send now (ramped)
+    traj = {}                   # leadscrew -> (start, end, t0, profile) while a 'grow' runs
     sending = threading.Event()
 
     def publisher():            # 50 Hz: ramp cmd toward goal and publish
@@ -184,6 +261,17 @@ def main():
                 continue
             with lock:
                 for n in cmd:
+                    if is_screw(n):
+                        tr = traj.get(n)
+                        if tr:                    # 'grow': follow the planned profile
+                            start, end_, t0, prof = tr
+                            s = prof(now - t0)
+                            cmd[n] = start + (end_ - start) * s
+                            if s >= 1.0:
+                                del traj[n]
+                        else:
+                            cmd[n] = goal[n]      # the node's leadscrew loop sets the speed
+                        continue
                     d = goal[n] - cmd[n]
                     cmd[n] += max(-speed * dt, min(speed * dt, d))
                 names, pos = list(cmd), [float(cmd[n]) for n in cmd]
@@ -222,6 +310,10 @@ def main():
         for n in cmd:
             p, e, tg, _ = js[n]
             lo, hi, _ = limits[n]
+            if is_screw(n):
+                print('  %-24s now %+7.2f mm    goal %+7.2f   torque %+6.2f Nm   (limits %.1f..%.1f mm)'
+                      % (n, p, goal[n], e, lo, hi))
+                continue
             print('  %-20s now %+7.1f deg   goal %+7.1f   torque %+6.2f Nm   (limits %+.0f..%+.0f)'
                   % (n, math.degrees(p), math.degrees(goal[n]), e, math.degrees(lo), math.degrees(hi)))
 
@@ -247,9 +339,16 @@ def main():
                      '  python3 ~/jp_ws/tools/move.py make-config   then restart the node with a move_*.yaml')
         if cfg == MAIN:
             sys.exit('the node runs the FULL robot config: use a move_*.yaml level for this tool')
+        if os.path.getmtime(MAIN) > os.path.getmtime(cfg):
+            if not a.stale_ok:
+                sys.exit('REFUSED: nova_robot.yaml was changed AFTER %s was generated, so the node runs OLD\n'
+                         'settings (directions, limits...). Stop the node, then:\n'
+                         '  python3 ~/jp_ws/tools/move.py make-config [--leadscrews]\n'
+                         'and start the node again.' % os.path.basename(cfg))
+            print('WARNING: running OLD settings from %s (--stale-ok)' % os.path.basename(cfg))
         limits = joint_limits(cfg)
         speed = math.radians(max(a.speed, 0.5))
-        fastest = min(r for _, _, r in limits.values())
+        fastest = min(r for n, (_, _, r) in limits.items() if not is_screw(n))
         if speed > fastest:
             print('speed capped to %.0f deg/s by this level' % math.degrees(fastest))
             speed = fastest
@@ -257,13 +356,25 @@ def main():
         if mode not in ('DISABLED', 'STANDBY', 'ACTIVE'):
             sys.exit('node is in %s (%s): run  novactl disable  first' % (mode, ev))
         print('node is %s. Leg supported, e-stop in hand.' % mode)
+        for n in sorted(limits, key=lambda n: (is_screw(n), n)):
+            if n in js:
+                p, _, _, v = js[n]
+                if not v:
+                    print('  %-24s  no position (UNHOMED / offline)' % n)
+                elif is_screw(n):
+                    print('  %-24s %+7.2f mm   (startup takes it to %.1f mm)' % (n, p, DEFAULTS.get(n, 0.0)))
+                else:
+                    print('  %-24s %+7.1f deg  (startup takes it to %+.1f deg)'
+                          % (n, math.degrees(p), math.degrees(DEFAULTS.get(n, 0.0))))
         if mode != 'ACTIVE':
-            if input('Type  yes  to power the motors (they go slowly to the zero pose): ').strip() != 'yes':
+            if input('Type  yes  to power the motors (they go slowly to the DEFAULT pose above): ').strip() != 'yes':
                 sys.exit('not started')
         if mode == 'DISABLED':
             ok, text = call('enable')
             print(text)
-            if not ok or wait_mode(('STANDBY',), 15) != 'STANDBY':
+            if ok:  # the soft start can be long when a joint starts far from 0 (max 5.7 deg/s)
+                print('soft start: every joint goes slowly to its default pose (%s)' % snap()[2])
+            if not ok or wait_mode(('STANDBY', 'DAMP', 'DISABLED'), 180) != 'STANDBY':
                 sys.exit('did not reach STANDBY: %s' % snap()[2])
         _, mode, _, js = snap()
         # the joints the node actually controls: valid position and a finite target
@@ -271,6 +382,9 @@ def main():
             for n, (p, e, tg, v) in js.items():
                 if v and math.isfinite(tg) and n in limits:
                     goal[n] = cmd[n] = tg
+                elif is_screw(n) and n in limits and v and math.isfinite(p):
+                    lo, hi, _ = limits[n]          # where the node is taking it (soft start: 0), else hold
+                    goal[n] = cmd[n] = tg if math.isfinite(tg) else min(max(p, lo), hi)
         if not cmd:
             sys.exit('no controllable joints')
         sending.set()
@@ -280,8 +394,20 @@ def main():
             if not ok or wait_mode(('ACTIVE',), 3) != 'ACTIVE':
                 sending.clear()
                 sys.exit('not ACTIVE: %s' % snap()[2])
+        time.sleep(0.5)                  # a homed leadscrew now shows a finite target
+        js = snap()[3]
+        for n in [n for n in cmd if is_screw(n)]:
+            if not math.isfinite(js[n][2]):
+                print('%s is UNHOMED: it will not move. Retract it fully, then (node running):\n'
+                      '  novactl prismatic-zero %s' % (n, n))
+                with lock:
+                    del cmd[n], goal[n]
+        for n in limits:
+            if is_screw(n) and n not in cmd and n in js and not js[n][3]:
+                print('%s: no position -> UNHOMED (or offline), it will not move. Retract it fully, then\n'
+                      '  novactl prismatic-zero %s      (node running, motors may stay off)' % (n, n))
         print('ACTIVE. Joints: ' + ', '.join(cmd))
-        print('type e.g.  knee -10   hip_yaw 5   all 0   show   off')
+        print('type e.g.  knee -10   hip_yaw 5   upper 2   all 0   show   off')
         show()
         while True:
             t, mode, ev, _ = snap()
@@ -296,6 +422,52 @@ def main():
             if line[0] == 'show':
                 show()
                 continue
+            if line[0] == 'home':  # the default (policy start) pose; leadscrews to their default
+                line = ['__home__', '0']
+            if line[0] == 'grow':
+                screws = [n for n in cmd if is_screw(n)]
+                try:
+                    mm_goal, pct = float(line[1]), float(line[2])
+                except (IndexError, ValueError):
+                    print('usage: grow <mm> <percent>   e.g.  grow 40 50')
+                    continue
+                if not screws:
+                    print('no leadscrew is powered (make-config --leadscrews, homed?)')
+                    continue
+                if not 0 < pct <= 100:
+                    print('percent must be 1..100')
+                    continue
+                vtop = min(limits[n][2] for n in screws)       # the running config's cap
+                v = vtop * pct / 100.0
+                lo = max(limits[n][0] for n in screws)
+                hi = min(limits[n][1] for n in screws)
+                g = min(max(mm_goal, lo), hi)
+                if g != mm_goal:
+                    print('%.1f mm is outside the travel, going to %.1f mm' % (mm_goal, g))
+                js = snap()[3]
+                start = {n: js[n][0] for n in screws}
+                dist = max(abs(g - start[n]) for n in screws)
+                if dist < 0.05:
+                    print('already there')
+                    continue
+                prof, dur = grow_profile(dist, v, GROW_ACCEL)
+                t0 = time.monotonic()
+                with lock:
+                    for n in screws:
+                        traj[n] = (start[n], g, t0, prof)
+                        goal[n] = g
+                print('grow both to %.1f mm at %.0f %% = %.1f mm/s (top %.0f mm/s): ~%.1f s (Ctrl+C = stop)'
+                      % (g, pct, v, vtop, dur))
+                end = t0 + dur + 4.0      # + the node's last-mm approach (2 mm/s near the ends)
+                while time.monotonic() < end and snap()[1] == 'ACTIVE':
+                    js = snap()[3]
+                    if not traj and all(abs(g - js[n][0]) <= 0.3 for n in screws):
+                        break
+                    time.sleep(0.05)
+                took = time.monotonic() - t0
+                show()
+                print('took %.1f s' % took)
+                continue
             if len(line) != 2:
                 print('usage: <joint> <deg>   e.g.  knee -10')
                 continue
@@ -304,20 +476,37 @@ def main():
             except ValueError:
                 print('not a number: ' + line[1])
                 continue
-            names = list(cmd) if line[0] == 'all' else [n for n in cmd if line[0] in n]
-            if not names or (line[0] != 'all' and len(names) > 1):
+            names = list(cmd) if line[0] in ('all', '__home__') else [n for n in cmd if line[0] in n]
+            if not names or (line[0] not in ('all', '__home__') and len(names) > 1):
                 print('which joint? ' + ', '.join(names or cmd))
                 continue
             with lock:
                 for n in names:
                     lo, hi, _ = limits[n]
-                    g = min(max(math.radians(deg), lo), hi)
-                    if g != math.radians(deg):
-                        print('%s: %+.1f is outside its limits, going to %+.1f' % (n, deg, math.degrees(g)))
+                    want = deg if is_screw(n) else math.radians(deg)
+                    if line[0] == '__home__':
+                        want = DEFAULTS.get(n, 0.0)
+                    g = min(max(want, lo), hi)
+                    if g != want:
+                        unit = ' mm' if is_screw(n) else ' deg'
+                        print('%s: %+.1f%s is outside its limits, going to %+.1f%s'
+                              % (n, deg, unit, g if is_screw(n) else math.degrees(g), unit))
                     goal[n] = g
-            # wait until there (or Enter-less timeout), then report
-            end = time.monotonic() + 3 + max(abs(goal[n] - cmd[n]) for n in names) / speed
-            while time.monotonic() < end and any(abs(goal[n] - cmd[n]) > 1e-4 for n in names):
+            # wait until there (or timeout), then report
+            screws = [n for n in names if is_screw(n)]
+            rot = [n for n in names if not is_screw(n)]
+            js = snap()[3]
+            t_screw = max([abs(goal[n] - js[n][0]) / limits[n][2] + 3.0 for n in screws] or [0])  # +slow zone
+            t_rot = max([abs(goal[n] - cmd[n]) / speed for n in rot] or [0])
+            end = time.monotonic() + 3 + max(t_screw, t_rot)
+            if screws:
+                print('moving %s ... (Ctrl+C = stop)' % ', '.join(screws + rot))
+
+            def arrived():
+                js = snap()[3]
+                return (all(abs(goal[n] - cmd[n]) <= 1e-4 for n in rot) and
+                        all(abs(goal[n] - js[n][0]) <= 0.3 for n in screws))
+            while time.monotonic() < end and snap()[1] == 'ACTIVE' and not arrived():
                 time.sleep(0.05)
             time.sleep(0.5)
             show()

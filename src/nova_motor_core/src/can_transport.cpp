@@ -108,7 +108,17 @@ bool SocketCanTransport::recv(CanFrame& f) {
   return false;
 }
 
+std::string busStuckHint(const std::string& iface, const BusStats& s) {
+  if (!s.open) return iface + " is not open (interface down? run the CAN bring-up commands)";
+  if (s.bus_off) return iface + " is BUS-OFF: the kernel restarts it by itself (restart-ms); if it never comes back, check wiring/termination";
+  if (s.error_passive)
+    return iface + ": no motor acknowledges (motor power off / e-stop pressed?)";
+  return iface + ": the CAN driver is not sending (crashed?). Check: dmesg | grep mcp251 . If "
+         "'sudo ip link set " + iface + " down' hangs, reboot the Pi";
+}
+
 void SocketCanTransport::service(std::chrono::steady_clock::time_point now) {
+  tx_prog_.update(stats_, now);
   if ((fd_ < 0 || want_reopen_) && now >= next_reopen_) {
     next_reopen_ = now + std::chrono::seconds(1);
     if (open()) ++stats_.reopen_count;

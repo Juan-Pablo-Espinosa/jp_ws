@@ -32,6 +32,8 @@
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <filesystem>
 #include <memory>
+#include <algorithm>
+#include <cstdio>
 #include <mutex>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -80,6 +82,7 @@ class NovaControlNode : public rclcpp::Node {
     const std::string default_cfg =
         ament_index_cpp_share() + "/config/nova_robot.yaml";
     cfg_path_ = declare_parameter<std::string>("config_file", default_cfg);
+    allow_full_strength_ = declare_parameter<bool>("allow_full_strength", false);
 
     // ---- configuration (throws with a readable message on any problem)
     cfg_ = nova::loadRobotConfig(cfg_path_);
@@ -107,6 +110,10 @@ class NovaControlNode : public rclcpp::Node {
     ctl_ = std::make_unique<nova::Controller>(cfg_, tr, cal, pstates);
 
     RCLCPP_INFO(get_logger(), "config: %s (hash %s)", cfg_path_.c_str(), cfg_.config_hash.c_str());
+    if (cfg_.full_strength)
+      RCLCPP_WARN(get_logger(), "FULL-STRENGTH config: enable is %s", allow_full_strength_
+                  ? "ALLOWED (allow_full_strength:=true) - keep everyone clear of the robot"
+                  : "REFUSED unless launched with allow_full_strength:=true (bench: use a move.py config)");
     blackbox_dir_ = cfg_.state_dir + "/blackbox";
     RCLCPP_INFO(get_logger(), "calibration: %s", cfg_.calibration_file.c_str());
     RCLCPP_INFO(get_logger(), "prismatic state: %s", prismatic_file_.c_str());
@@ -390,6 +397,17 @@ class NovaControlNode : public rclcpp::Node {
     ctl.values.push_back(kv("realtime", stats_.realtime ? "yes" : "NO"));
     ctl.values.push_back(kv("last_event", s.last_event));
     ctl.values.push_back(kv("config_hash", cfg_.config_hash));
+    {
+      std::lock_guard<std::mutex> lk(lat_mtx_);
+      char b[96];
+      if (lat_n_ > 0)
+        std::snprintf(b, sizeof(b), "mean %.1f / max %.1f ms over %d actions", lat_sum_ / lat_n_, lat_max_, lat_n_);
+      else
+        std::snprintf(b, sizeof(b), "no stamped actions (policy must copy the observation stamp)");
+      ctl.values.push_back(kv("obs_to_action_latency", b));
+      lat_sum_ = lat_max_ = 0.0;
+      lat_n_ = 0;
+    }
     ctl.values.push_back(kv("blackbox_saved", std::to_string(blackbox_saved_.load())));
     {
       std::lock_guard<std::mutex> lk(bb_mtx_);
@@ -403,6 +421,10 @@ class NovaControlNode : public rclcpp::Node {
       if (!b.enabled) {
         st.level = DiagnosticStatus::OK;
         st.message = "disabled in config";
+      } else if (b.stats.tx_stuck_s > 1.0) {
+        st.level = DiagnosticStatus::ERROR;
+        st.message = "TX STUCK " + std::to_string(static_cast<int>(b.stats.tx_stuck_s)) + " s: " +
+                     nova::busStuckHint(b.interface, b.stats);
       } else if (!b.stats.open || b.stats.bus_off) {
         st.level = DiagnosticStatus::ERROR;
         st.message = !b.stats.open ? "interface not open" : "BUS-OFF";
@@ -438,8 +460,11 @@ class NovaControlNode : public rclcpp::Node {
     diag_pub_->publish(arr);
   }
 
+  // Called from the publish thread AND from the prismatic_set_zero service: both write the same
+  // <file>.tmp, so without this lock one rename fails (seen on the bench 2026-11-23).
   void savePrismatic(const nova::Snapshot& s, bool force) {
     if (s.prismatic.empty()) return;
+    std::lock_guard<std::mutex> lk(save_mtx_);
     if (!force && s.prismatic_version == saved_version_) return;
     const auto t = std::chrono::steady_clock::now();
     if (!force && t - last_save_ < 500ms) return;  // at most 2 writes per second
@@ -458,6 +483,24 @@ class NovaControlNode : public rclcpp::Node {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                            "/nova/actions: name and position have different lengths - ignored");
       return;
+    }
+    // Latency: the policy copies the header.stamp of the observation it used into the action,
+    // so now - stamp = observation -> action received (same Pi clock, no sync needed). Budget
+    // from the training: <= 20 ms observation -> torque applied (+ up to one 5 ms tick here).
+    const rclcpp::Time st(m.header.stamp, RCL_ROS_TIME);
+    if (st.nanoseconds() > 0) {
+      const double lat = (now() - st).seconds() * 1000.0;
+      if (lat >= 0.0 && lat < 1000.0) {
+        {
+          std::lock_guard<std::mutex> lk(lat_mtx_);
+          lat_sum_ += lat;
+          lat_max_ = std::max(lat_max_, lat);
+          ++lat_n_;
+        }
+        if (lat > 20.0)
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                               "observation -> action latency %.1f ms (budget 20 ms)", lat);
+      }
     }
     const auto r = ctl_->submitActions(m.name, m.position);
     if (r.unknown || r.non_finite)
@@ -480,6 +523,14 @@ class NovaControlNode : public rclcpp::Node {
         "~/" + name,
         [this, c, name](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                         std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
+          if (c == Command::Enable && cfg_.full_strength && !allow_full_strength_) {
+            res->success = false;
+            res->message = "REFUSED: " + cfg_path_ + " is a FULL-STRENGTH config. On the bench use a "
+                           "tools/move.py config (weak/medium/strong). For the real robot (ground / "
+                           "harness) launch with allow_full_strength:=true";
+            RCLCPP_WARN(get_logger(), "[enable] %s", res->message.c_str());
+            return;
+          }
           const auto r = wait(ctl_->request(c));
           res->success = r.ok;
           res->message = r.message;
@@ -516,6 +567,11 @@ class NovaControlNode : public rclcpp::Node {
   // ------------------------------------------------------------------ members
   std::string cfg_path_, prismatic_file_, blackbox_dir_;
   std::thread blackbox_thread_;
+  bool allow_full_strength_ = false;
+  std::mutex save_mtx_;  // savePrismatic + its saved_version_/last_save_
+  std::mutex lat_mtx_;   // observation -> action latency, per diagnostics period
+  double lat_sum_ = 0.0, lat_max_ = 0.0;
+  int lat_n_ = 0;
   std::atomic<uint64_t> blackbox_saved_{0};
   std::mutex bb_mtx_;
   std::string last_blackbox_;  // guarded by bb_mtx_
