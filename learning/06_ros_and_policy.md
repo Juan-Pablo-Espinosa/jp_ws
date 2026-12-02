@@ -32,5 +32,14 @@ either way; the plain node is simpler. Switching is a launch-file change.
 * black-box thread: writes CSVs when the core froze a capture.
 * ROS executor (2 threads): action subscriber and services.
 
+## One library, many limbs: namespaces
+The node's topic names are RELATIVE: started in namespace `/nova` (the default, the lower body)
+it uses `/nova/actions`, `/nova/observations`, `/nova/control/enable`; the upper body runs the
+same node on its own Pi with `namespace:=/nova/upper` -> `/nova/upper/actions` ... Nothing in the
+code knows "leg" or "arm": the config file decides which motors, the namespace keeps instances
+apart on one network, and the tools follow `NOVA_NS` / `NOVA_CONFIG` / `NOVA_STATE`.
+Try it: `ros2 launch nova_sim nova_sim.launch.py config_file:=$HOME/jp_ws/src/nova_control/config/upper_body.example.yaml namespace:=/nova/upper`
+and `ros2 topic list` (domain 77!). Question: why do the arm CAN ids start at 17?
+
 Exercise: `ex06_obs_printer.py` - a tiny ROS 2 node that prints the joints in degrees, run against
-the simulator.
+the simulator. Extra: make it take the namespace from `NOVA_NS`.

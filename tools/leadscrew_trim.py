@@ -19,8 +19,8 @@ import sys
 
 import yaml
 
-CFG = os.path.expanduser('~/jp_ws/src/nova_control/config/nova_robot.yaml')
-STATE = os.path.expanduser('~/jp_ws/state/prismatic_state.yaml')
+CFG = os.path.expanduser(os.environ.get('NOVA_CONFIG', '~/jp_ws/src/nova_control/config/nova_robot.yaml'))
+STATE = os.path.join(os.path.expanduser(os.environ.get('NOVA_STATE', '~/jp_ws/state')), 'prismatic_state.yaml')
 
 
 def main():

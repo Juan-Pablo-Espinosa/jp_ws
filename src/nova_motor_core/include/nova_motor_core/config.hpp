@@ -37,6 +37,9 @@ struct JointParams {
   double max_accel = 60.0;        // rad/s^2, max acceleration of the TARGET (no sudden starts/stops)
   double damping_kd = 0.0;        // joint-space kd used in DAMP mode
   double max_tracking_error = 0;  // rad, |target - measured| that triggers a fault (0 = off)
+  // Limit brake: the deceleration (rad/s^2) this joint can count on when braking (see
+  // safety.limit_brake_decel). 0 = use the safety value. tools/characterize.py suggests one.
+  double brake_decel = 0.0;
 };
 
 struct PrismaticParams {
@@ -122,6 +125,10 @@ struct SafetyConfig {
   double soft_start_s = 3.0;
   double soft_start_max_rate = 0.1;     // rad/s: soft start takes longer when a joint is far away
   double action_jump_warn = 0.5;        // rad: requested target jumped this much between two actions -> warning
+  // Limit brake (all revolute joints, STANDBY/ACTIVE): while a joint moves toward a limit, the
+  // limit its target may reach moves in by the braking distance v^2 / (2 * decel), so it brakes in
+  // time instead of coasting into the hard stop. rad/s^2; 0 = off. Per joint: joint.brake_decel.
+  double limit_brake_decel = 30.0;
   double temperature_warn_c = 70.0;
   double temperature_fault_c = 85.0;
   double position_hard_margin = 0.15;   // rad, measured outside range by more -> fault
@@ -154,6 +161,9 @@ struct RobotConfig {
   // refuses `enable` unless it was started with allow_full_strength:=true, so a bench session
   // can never run it by accident. The bench tools generate configs with false.
   bool full_strength = false;
+  // Which body part this instance drives (logs, diagnostics, tools). The same library runs the
+  // lower body (this repo's nova_robot.yaml) and the upper body on its own Pi.
+  std::string name = "lower_body";
   std::string motor_native_positive = "ccw";
   std::string state_dir;           // prismatic persistence lives here
   std::string calibration_file;

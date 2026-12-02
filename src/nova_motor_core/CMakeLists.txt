@@ -26,8 +26,16 @@ target_include_directories(${PROJECT_NAME} PUBLIC
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(${PROJECT_NAME} PRIVATE yaml-cpp Threads::Threads)
 
+# Simulated RobStride motors on a fake CAN bus (unit tests + the nova_sim package).
+add_library(${PROJECT_NAME}_sim SHARED test/fake_bus.cpp)
+target_include_directories(${PROJECT_NAME}_sim PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/test>
+  $<INSTALL_INTERFACE:include/${PROJECT_NAME}/sim>)
+target_link_libraries(${PROJECT_NAME}_sim PUBLIC ${PROJECT_NAME})
+
 install(DIRECTORY include/ DESTINATION include)
-install(TARGETS ${PROJECT_NAME} EXPORT export_${PROJECT_NAME}
+install(FILES test/fake_bus.hpp DESTINATION include/${PROJECT_NAME}/sim)
+install(TARGETS ${PROJECT_NAME} ${PROJECT_NAME}_sim EXPORT export_${PROJECT_NAME}
   LIBRARY DESTINATION lib ARCHIVE DESTINATION lib RUNTIME DESTINATION bin)
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 
@@ -38,10 +46,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_protocol ${PROJECT_NAME})
   ament_add_gtest(test_ankle test/test_ankle.cpp)
   target_link_libraries(test_ankle ${PROJECT_NAME})
-  ament_add_gtest(test_controller test/test_controller.cpp test/fake_bus.cpp)
-  target_link_libraries(test_controller ${PROJECT_NAME})
+  ament_add_gtest(test_controller test/test_controller.cpp)
+  target_link_libraries(test_controller ${PROJECT_NAME} ${PROJECT_NAME}_sim)
   target_compile_definitions(test_controller PRIVATE
-    NOVA_EXAMPLE_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/../nova_control/config/nova_robot.yaml")
+    NOVA_EXAMPLE_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/../nova_control/config/nova_robot.yaml"
+    NOVA_UPPER_EXAMPLE_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/../nova_control/config/upper_body.example.yaml")
 endif()
 
 ament_package()

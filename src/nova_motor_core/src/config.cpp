@@ -71,6 +71,8 @@ JointParams loadJoint(const YAML::Node& n, const std::string& where) {
   j.max_accel = opt<double>(n, "max_accel", j.max_accel, where);
   j.damping_kd = finite(req<double>(n, "damping_kd", where), where, "damping_kd");
   j.max_tracking_error = opt<double>(n, "max_tracking_error", 0.0, where);
+  j.brake_decel = opt<double>(n, "brake_decel", 0.0, where);
+  if (!std::isfinite(j.brake_decel) || j.brake_decel < 0) fail(where, "brake_decel must be >= 0");
   if (!(j.min < j.max)) fail(where, "min must be < max");
   if (j.max - j.min >= 2.0 * M_PI - 0.7)
     fail(where, "range must be smaller than ~2pi-0.7 rad so the motor turn can be resolved");
@@ -160,6 +162,7 @@ RobotConfig loadRobotConfig(const std::string& path) {
   const YAML::Node robot = root["robot"];
   c.rate_hz = req<double>(robot, "rate_hz", "robot");
   c.full_strength = opt<bool>(robot, "full_strength", false, "robot");
+  c.name = opt<std::string>(robot, "name", c.name, "robot");
   if (c.rate_hz < 50 || c.rate_hz > 1000) fail("robot", "rate_hz must be within 50..1000");
   c.motor_native_positive = req<std::string>(robot, "motor_native_positive", "robot");
   if (c.motor_native_positive != "cw" && c.motor_native_positive != "ccw")
@@ -210,6 +213,9 @@ RobotConfig loadRobotConfig(const std::string& path) {
   sf.soft_start_s = opt<double>(s, "soft_start_s", sf.soft_start_s, "safety");
   sf.soft_start_max_rate = opt<double>(s, "soft_start_max_rate", sf.soft_start_max_rate, "safety");
   sf.action_jump_warn = opt<double>(s, "action_jump_warn", sf.action_jump_warn, "safety");
+  sf.limit_brake_decel = opt<double>(s, "limit_brake_decel", sf.limit_brake_decel, "safety");
+  if (!std::isfinite(sf.limit_brake_decel) || sf.limit_brake_decel < 0)
+    fail("safety", "limit_brake_decel must be >= 0 (0 = off)");
   sf.temperature_warn_c = opt<double>(s, "temperature_warn_c", sf.temperature_warn_c, "safety");
   sf.temperature_fault_c = opt<double>(s, "temperature_fault_c", sf.temperature_fault_c, "safety");
   sf.position_hard_margin =

@@ -67,6 +67,12 @@ safety:
   # tools generate configs with `limited` (clamped + ramped targets).
   policy_targets: passthrough
   soft_stop_zone: 0.1           # rad: within this of a limit, the part of q* beyond it fades to 0
+  # Limit brake (2026-12-01): moving toward a limit, the joint must be able to stop before it at this
+  # deceleration (rad/s^2). Faster than that -> the target stops short of the limit and the motor
+  # brakes (MIT velocity target + raised kd). Keeps a fast policy motion out of the hard stop.
+  # Conservative default; per joint `brake_decel:` once tools/characterize.py has measured the leg.
+  # 0 = off.
+  limit_brake_decel: 30.0
   temperature_warn_c: 70.0      # VERIFY against the motor datasheets
   temperature_fault_c: 85.0     # VERIFY
   position_hard_margin: 0.15    # rad beyond the range (measured) -> fault
@@ -102,7 +108,7 @@ measured_ranges_deg:
   # ---- right leg, by hand, 2026-11-22
   right_hip_pitch:         [0.0, 180.0]    # id 9   leg fully forward      -> fully back
   right_hip_roll:          [5.0, 130.0]    # id 10  inward, legs together  -> outward
-  right_hip_yaw:           [45.0, 315.0]   # id 11  twisted outward        -> other way (VERIFY)
+  right_hip_yaw:           [81.43, 273.43] # id 11  JP 2026-12-01: +-90 deg joint limits = zero 177.43 +-(90 + 6 margin)
   right_knee_pitch:        [98.0, 210.0]   # id 13  extended -> contracted. First measured as 110; the zero pose
                                            # (straight, 104.5) wins: 98 leaves it inside the 6 deg margin
   right_ankle_motor_left:  [12.3, 148.1]   # id 15  toes up                -> toes down

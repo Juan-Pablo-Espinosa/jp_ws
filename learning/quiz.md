@@ -22,6 +22,10 @@ Answer in your own words first, then check at the bottom.
 15. Why must the node NOT add gravity compensation to the hip and knee?
 16. How do you make sure a bench session can never run at full strength?
 17. You changed `rampStep`. List the test steps, in order, before the real leg moves again.
+18. Hip pitch follows a smooth 1 s move about 0.24 s late and ends 6 deg low at 80 deg. Bug or
+    physics? Which two numbers predict it?
+19. Why does the limit brake brake inside the MOTOR (velocity target + kd) instead of moving the
+    Pi's target behind the joint?
 
 ---
 Answers
@@ -64,3 +68,7 @@ Answers
 17. colcon build + colcon test (add a unit test for the change) -> learning/sim + move.py /
     bench_check.py -> real leg on move_weak.yaml with bench_check.py -> medium -> strong. Keep the
     reports and compare with the previous ones.
+18. Physics of the PD (the sim has it too, the policy learned it): lag ~ kd / kp = 18/75 = 0.24 s,
+    sag = gravity / kp = 8 N m * sin(80 deg) / 75 = 0.105 rad = 6 deg.
+19. A loop updated every 5 ms cannot be very stiff: on a light joint the Pi-side "wall" rang. The
+    motor's own loop runs much faster, so stiff braking is stable there.

@@ -33,8 +33,9 @@ import time
 
 import yaml
 
-MAIN = os.path.expanduser('~/jp_ws/src/nova_control/config/nova_robot.yaml')
-WEAK = os.path.expanduser('~/jp_ws/state/weak_test.yaml')
+MAIN = os.path.expanduser(os.environ.get('NOVA_CONFIG', '~/jp_ws/src/nova_control/config/nova_robot.yaml'))
+NS = '/' + os.environ.get('NOVA_NS', '/nova').strip('/')   # which instance (/nova = lower body)
+WEAK = os.path.join(os.path.expanduser(os.environ.get('NOVA_STATE', '~/jp_ws/state')), 'weak_test.yaml')
 OUT = os.environ.get('NOVA_READINGS', os.path.expanduser('~/jp_ws/state/readings'))
 
 # ------------------------------------------------------------------ weak limits (edit here)
@@ -271,14 +272,16 @@ def run(a):
 
     def on_diag(msg):
         for s in msg.status:
+            if s.name != NS.strip('/') + '/controller':
+                continue
             for kv in s.values:
                 if kv.key == 'config_hash':
                     latest['hash'] = kv.value
 
-    node.create_subscription(Observation, '/nova/observations', on_obs, be)
+    node.create_subscription(Observation, NS + '/observations', on_obs, be)
     node.create_subscription(DiagnosticArray, '/diagnostics', on_diag, 10)
-    pub = node.create_publisher(Actions, '/nova/actions', be)
-    clients = {n: node.create_client(Trigger, '/nova/control/' + n)
+    pub = node.create_publisher(Actions, NS + '/actions', be)
+    clients = {n: node.create_client(Trigger, NS + '/control/' + n)
                for n in ('enable', 'arm', 'disarm', 'damp', 'disable', 'blackbox')}
     ex = SingleThreadedExecutor()
     ex.add_node(node)

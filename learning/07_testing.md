@@ -14,7 +14,9 @@ simple physics (inertia, friction, torque cap, external torque, `stuck`). A test
 (config + fake buses + Controller), runs ticks with `r.run(n)`, and checks what happened.
 Every bench surprise today became a test (e.g. `PrismaticBogusFirstReadingAfterPowerCutIsRechecked`).
 
-## 2. The simulator (`learning/sim`, real controller + simulated motors + ROS)
+## 2. The simulator (package `src/nova_sim`: the real controller + simulated motors + ROS)
+The simulated motors have inertia, friction, gravity and hard stops at the measured ranges; the
+true values are printed at start. `learning/sim/*.sh` are shortcuts.
 ```bash
 cd ~/jp_ws/learning/sim && ./build.sh          # once
 ./run_sim.sh ~/jp_ws/state/move_medium.yaml      # terminal 1
@@ -31,5 +33,11 @@ python3 ~/jp_ws/tools/bench_check.py             # or the bench check
 4. Keep the reports: comparing them over time shows wear, loose parts, wrong changes.
 5. Full strength (`nova_robot.yaml`) only with the robot on the ground / in a harness:
    `allow_full_strength:=true`.
+
+## 4. One command for all of it, and CI
+`scripts/check_all.sh` builds and runs every C++ test, the tool tests (`tools/tests/`) and the
+course solutions; `--sim` adds `scripts/sim_smoke.sh`: the simulator driven by the real tools
+(lower body bench_check + traj_test, and the upper-body example under `/nova/upper`). GitHub runs
+the same on every pull request (`.github/workflows/ci.yml`): red = do not merge.
 
 Exercise: `exercises/ex07_cpp_test/` - write a real C++ unit test against the controller.

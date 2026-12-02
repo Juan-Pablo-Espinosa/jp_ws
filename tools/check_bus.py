@@ -26,7 +26,7 @@ FRAME = struct.Struct('=IB3x8s')
 NAMES = {1: 'hip pitch', 2: 'hip roll', 3: 'hip yaw', 4: 'upper prismatic', 5: 'knee',
          6: 'lower prismatic', 7: 'ankle motor left', 8: 'ankle motor right'}
 LEG = {'left': range(1, 9), 'right': range(9, 17)}
-OUT = os.path.expanduser('~/jp_ws/state/readings')
+OUT = os.path.join(os.path.expanduser(os.environ.get('NOVA_STATE', '~/jp_ws/state')), 'readings')
 
 
 def name(i):

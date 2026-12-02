@@ -39,9 +39,27 @@ import yaml
 
 GROW_ACCEL = 60.0   # mm/s^2 for 'grow': 0 -> 30 mm/s in 0.5 s, and the same to stop
 
-MAIN = os.path.expanduser('~/jp_ws/src/nova_control/config/nova_robot.yaml')
-STATE = os.path.expanduser('~/jp_ws/state')
-DESCRIPTION = os.path.expanduser('~/jp_ws/src/nova_ros2_control/scripts/nova_description')
+# Which instance the tools talk to (the same tools serve the lower body and the upper body):
+#   NOVA_NS      ROS namespace of the node            (default /nova = lower body)
+#   NOVA_CONFIG  that instance's full robot config    (default: the lower body's nova_robot.yaml)
+#   NOVA_STATE   where bench configs / readings go    (default ~/jp_ws/state)
+# e.g. on the upper-body Pi:  export NOVA_NS=/nova/upper NOVA_CONFIG=~/jp_ws/src/nova_control/config/upper_body.yaml
+NS = '/' + os.environ.get('NOVA_NS', '/nova').strip('/')
+MAIN = os.path.expanduser(os.environ.get('NOVA_CONFIG', os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), 'src', 'nova_control', 'config', 'nova_robot.yaml')))
+STATE = os.path.expanduser(os.environ.get('NOVA_STATE', '~/jp_ws/state'))
+
+
+def topic(name):
+    """'observations' -> '/nova/observations' (or '/nova/upper/observations' ...)"""
+    return NS + '/' + name
+
+
+def diag_name():
+    """the node's controller status name in /diagnostics (it carries the config hash)"""
+    return NS.strip('/') + '/controller'
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # works from any checkout (CI)
+DESCRIPTION = os.path.join(REPO, 'src', 'nova_ros2_control', 'scripts', 'nova_description')
 
 # ------------------------------------------------------------------ levels (edit here)
 # torque: cap written into each motor (N*m), never above nova_robot.yaml
@@ -56,23 +74,34 @@ DESCRIPTION = os.path.expanduser('~/jp_ws/src/nova_ros2_control/scripts/nova_des
 # screw_kd: leadscrew motor speed-loop gain (N*m per rad/s, RS00 max 5). The push when stuck is
 #     kd * commanded speed, so with kd 1 it never reached the torque cap near a target (bench
 #     2026-11-23: stalled at 0.80 Nm with a 1.0 Nm cap). Higher kd -> the cap is the real limit.
+# torque: per joint KIND (the name without the side prefix). A joint not listed (e.g. an arm joint)
+#     gets `frac` of its cap in the full config - so the levels work for any limb.
 LEVELS = {
-    'weak':   dict(torque={'hip_pitch': 12, 'hip_roll': 12, 'hip_yaw': 5, 'knee_pitch': 8},
+    'weak':   dict(torque={'hip_pitch': 12, 'hip_roll': 12, 'hip_yaw': 5, 'knee_pitch': 8}, frac=0.10,
                    kp=1.0, rate=0.2, lag=0.35, vel=1.5, screw_torque=0.4, screw_speed=5.0, screw_kd=3.0),
-    'medium': dict(torque={'hip_pitch': 22, 'hip_roll': 15, 'hip_yaw': 7, 'knee_pitch': 22},
+    'medium': dict(torque={'hip_pitch': 22, 'hip_roll': 15, 'hip_yaw': 7, 'knee_pitch': 22}, frac=0.20,
                    kp=1.0, rate=0.8, lag=0.40, vel=2.5, screw_torque=1.0, screw_speed=15.0, screw_kd=4.0),
-    'strong': dict(torque={'hip_pitch': 40, 'hip_roll': 20, 'hip_yaw': 11, 'knee_pitch': 40},
+    'strong': dict(torque={'hip_pitch': 40, 'hip_roll': 20, 'hip_yaw': 11, 'knee_pitch': 40}, frac=0.33,
                    kp=1.0, rate=1.5, lag=0.45, vel=4.0, screw_torque=2.0, screw_speed=30.0, screw_kd=5.0),
+    # 'policy': the FINAL node's behaviour (targets straight to the PD like the sim + soft stop +
+    # limit brake; no ramp, no lag fault) at the strong level's torque caps. For tools that send
+    # SMOOTH policy-like trajectories (traj_test.py, characterize.py). move.py / bench_check.py
+    # refuse it: their step targets would hit the PD as steps.
+    'policy': dict(torque={'hip_pitch': 40, 'hip_roll': 20, 'hip_yaw': 11, 'knee_pitch': 40}, frac=0.33,
+                   kp=1.0, rate=3.0, lag=0.45, vel=6.0, screw_torque=2.0, screw_speed=30.0, screw_kd=5.0,
+                   passthrough=True),
 }
 
 
 def make_config(level, leg='right', leadscrews=False):
+    """leg = the motor-name prefix to power (right / left, or e.g. right_arm ... for other limbs)."""
     L = LEVELS[level]
     with open(MAIN) as f:
         c = json.loads(json.dumps(yaml.safe_load(f)))  # json round trip: anchors become copies
     c['safety'].update(action_timeout_ms=150, on_action_timeout='damp', soft_start_s=6.0,
                        joint_velocity_limit=L['vel'], auto_revive=False,
-                       policy_targets='limited')   # bench: clamped + ramped targets
+                       policy_targets='passthrough' if L.get('passthrough') else 'limited')
+    # bench: clamped + ramped targets (the policy level: like the final robot)
     for name, m in c['motors'].items():
         j = name.split('_', 1)[1]
         if leadscrews and m['role'] == 'prismatic' and name.startswith(leg + '_'):
@@ -86,11 +115,12 @@ def make_config(level, leg='right', leadscrews=False):
             # from the hardware, so -5 mm still leaves ~5 mm.
             pr['hard_limit_margin_mm'] = max(pr['hard_limit_margin_mm'], 5.0)
             continue
-        if m['role'] != 'revolute' or not name.startswith(leg + '_') or j not in L['torque']:
+        if m['role'] != 'revolute' or not name.startswith(leg + '_'):
             m['enabled'] = False
             continue
+        kind = name[len(leg) + 1:]
         jt = m['joint']
-        m['torque_limit'] = min(m['torque_limit'], L['torque'][j])
+        m['torque_limit'] = min(m['torque_limit'], L['torque'].get(kind, round(L['frac'] * m['torque_limit'], 1)))
         jt['kp'] = jt['kp'] * L['kp']
         jt['kd'] = jt['kd'] * math.sqrt(L['kp'])
         jt['max_rate'] = min(jt['max_rate'], L['rate'])
@@ -106,6 +136,12 @@ def make_config(level, leg='right', leadscrews=False):
     return path, c
 
 
+def is_passthrough(path):
+    """True if that config sends policy targets straight to the PD (no ramp)."""
+    with open(path) as f:
+        return (yaml.safe_load(f).get('safety') or {}).get('policy_targets', 'limited') == 'passthrough'
+
+
 def fnv1a(path):
     h = 1469598103934665603
     with open(path, 'rb') as f:
@@ -116,7 +152,7 @@ def fnv1a(path):
 
 def find_config(hash_):
     """The config file the node is running (matched by hash), or None."""
-    cands = [os.path.join(STATE, 'move_%s.yaml' % l) for l in LEVELS] + [os.path.join(STATE, 'weak_test.yaml'), MAIN]
+    cands = [os.path.join(STATE, 'move_%s.yaml' % lv) for lv in LEVELS] + [os.path.join(STATE, 'weak_test.yaml'), MAIN]
     for p in cands:
         if os.path.exists(p) and fnv1a(p) == hash_:
             return p
@@ -181,13 +217,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('cmd', nargs='?', choices=['make-config'], help='write the level configs')
     ap.add_argument('--speed', type=float, default=10.0, help='deg/s (rotary joints)')
-    ap.add_argument('--leadscrews', action='store_true', help='make-config: also power the two right leadscrews')
+    ap.add_argument('--leadscrews', action='store_true', help='make-config: also power the leadscrews of that side')
+    ap.add_argument('--side', default='right', help='make-config: motor-name prefix to power (default right)')
     ap.add_argument('--stale-ok', action='store_true',
                     help='run even if nova_robot.yaml changed after make-config (only to undo a move made with the old config)')
     a = ap.parse_args()
     if a.cmd == 'make-config':
         for level in LEVELS:
-            path, c = make_config(level, leadscrews=a.leadscrews)
+            path, c = make_config(level, leg=a.side, leadscrews=a.leadscrews)
             print(path)
             for n, m in c['motors'].items():
                 if m.get('enabled') is not False and m['role'] == 'prismatic':
@@ -227,14 +264,16 @@ def main():
 
     def on_diag(msg):
         for d in msg.status:
+            if d.name != diag_name():      # another instance (upper / lower body) on the network
+                continue
             for kv in d.values:
                 if kv.key == 'config_hash':
                     st['hash'] = kv.value
 
-    node.create_subscription(Observation, '/nova/observations', on_obs, be)
+    node.create_subscription(Observation, topic('observations'), on_obs, be)
     node.create_subscription(DiagnosticArray, '/diagnostics', on_diag, 10)
-    pub = node.create_publisher(Actions, '/nova/actions', be)
-    cli = {n: node.create_client(Trigger, '/nova/control/' + n) for n in ('enable', 'arm', 'damp', 'disable')}
+    pub = node.create_publisher(Actions, topic('actions'), be)
+    cli = {n: node.create_client(Trigger, topic('control/') + n) for n in ('enable', 'arm', 'damp', 'disable')}
     from rclpy.executors import SingleThreadedExecutor
     ex = SingleThreadedExecutor()
     ex.add_node(node)
@@ -339,6 +378,10 @@ def main():
                      '  python3 ~/jp_ws/tools/move.py make-config   then restart the node with a move_*.yaml')
         if cfg == MAIN:
             sys.exit('the node runs the FULL robot config: use a move_*.yaml level for this tool')
+        if is_passthrough(cfg):
+            sys.exit('%s sends targets straight to the PD (no ramp): typed positions would be STEPS.\n'
+                     'Use move_weak/medium/strong.yaml for move.py (policy level: traj_test.py, characterize.py)'
+                     % os.path.basename(cfg))
         if os.path.getmtime(MAIN) > os.path.getmtime(cfg):
             if not a.stale_ok:
                 sys.exit('REFUSED: nova_robot.yaml was changed AFTER %s was generated, so the node runs OLD\n'

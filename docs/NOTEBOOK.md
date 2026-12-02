@@ -1,0 +1,291 @@
+# NOVA lower body: notebook
+
+Diary + state of the project. Newest entry first. Anyone (human or Claude) who works on this
+adds an entry at the end of a session and keeps **What is left** true. Rules: `CLAUDE.md`.
+
+---
+
+## Next bench session (JP) - the leg is ours again since 2026-12-01 evening
+
+Code changed after the last bench run (node topics now namespace-relative - same names for the
+lower body; characterize analysis; limit-brake warning). So first a short sanity run:
+
+```bash
+cd ~/jp_ws && scripts/check_all.sh            # must say ALL CHECKS PASSED (no hardware)
+source install/setup.bash
+ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/move_strong.yaml
+python3 tools/move.py              # show, knee -20, hip_yaw 30, grow 20 50, all 0, off  (sanity)
+python3 tools/characterize.py --joints hip_pitch      # then hip_roll, hip_yaw; knee again (2nd run)
+python3 tools/characterize.py --joints prismatic      # leadscrews (drag, breakaway, torque needed)
+# restart the node with state/move_policy.yaml:
+python3 tools/traj_test.py hip_yaw -40 40 0.6 --profile linear    # crude policy: overshoot?
+python3 tools/traj_test.py knee -5 -80 0.8                         # faster knee
+```
+Bring back the report paths. Then: brake_decel per joint, weak/medium leadscrew torque (proposal
+weak 1.2 / medium 1.5 N m - waiting for JP's yes).
+
+---
+
+## What is left (the full list, in order)
+
+Legend: [JP] needs JP on the robot · [code] code work · [policy] for whoever trains the policy ·
+[hw] hardware / CAD.
+
+### A. Measure the real leg (next bench sessions)
+1. [JP] `python3 tools/move.py make-config --leadscrews` (configs are stale after every change
+   to `nova_robot.yaml`).
+2. [JP] `bench_check.py` on weak -> medium -> strong. Keep the reports. Watch hip yaw overshoot
+   (sim gains give it a damping ratio ~0.5).
+3. [JP] `characterize.py` on `move_strong.yaml`, leg hanging free. Run it **twice**: numbers that
+   change > 20 % are not settled. Gives per joint: friction (Fs, b), inertia J, gravity, sensor
+   noise, a measured `brake_decel`, and the leadscrews' drag + the torque cap they need.
+4. [code] From 3: set `brake_decel:` per joint in `nova_robot.yaml` (today all use the
+   conservative 30 rad/s^2), and raise the weak level's leadscrew torque in `move.py` LEVELS to
+   what the leadscrews need (weak 0.4 Nm stalled them on 2026-12-01).
+5. [JP] `traj_test.py` on `move_policy.yaml`: e.g. `knee 0 -60 1.0`, `hip_pitch 0 80 1.0`,
+   `hip_yaw -40 40 0.6`. This is the final node's behaviour at reduced torque. Compare the lag
+   and sag with the sim (same kp/kd).
+6. [policy] Send them the `params.yaml` from 3: friction_static / friction_dynamic / armature for
+   IsaacLab's IdentifiedActuator, sensor noise vs their observation noise, and ask them to
+   randomize the default joint positions (+-0.05 rad like Berkeley) because our zeros are eyeballed.
+7. [policy] Check that the sim's joint limits match `measured_ranges_deg` (hip yaw was just
+   changed to ~+-90 deg by JP on 2026-12-01).
+
+### B. Things the robot needs before it walks
+8. [hw][code] **Ankle**: confirm the linkage ratios (N_p = 3 / N_r = 1?) from CAD, measure the
+   real range (geometry suggests ~0.96 rad total pitch), set directions, enable motors 15/16.
+   Then run the ankle PD in joint space as torque, like the sim (kp 150, kd 4.81 / 1.645).
+   The limit brake does NOT cover the ankle yet (revolute joints only) - add it with this.
+9. [hw][code] **Exact zeros**: a jig or repeatable procedure, then `novactl calibrate`.
+10. [JP] **Real-time setup** on the Pi (README "Real-time setup") and check `/diagnostics`.
+11. [JP][code] **Left leg**: plug in, can1, measure ranges, directions (leadscrews still `cw`
+    unverified), calibrate.
+12. [policy][code] **Policy link**: the Jetson copies the observation stamp into the action;
+    measure `obs_to_action_latency`; confirm the observation has everything the policy uses
+    (IMU from the sensors node).
+13. [code] **Fall detection**, a **fault-injection soak test** (motor dropout, policy stop,
+    bus errors), first policy runs in a harness.
+14. [hw][code] **Leadscrew limit switches** (one NC switch per limb at the retracted end).
+15. [JP] Verify everything marked VERIFY in `nova_robot.yaml` (temperatures, ankle signs ...).
+
+### C. "Industrial grade" gaps (what a product would still need)
+16. [code] Persistent logging of every session (events + 200 Hz data ring) with rotation, not
+    only the black box on faults.
+17. [code] A health monitor over time: temperatures, friction drift (re-run characterize
+    monthly and compare), CAN error rates.
+18. [code] Watchdog between the node and systemd (sd_notify) so a hung node is restarted safely.
+19. [code] Config signing / versioning: the node logs the config hash; the policy should refuse
+    a config it was not trained with.
+20. [code] Integration test in CI: build + unit tests + a scripted simulator run of
+    `bench_check`/`traj_test` on every commit (needs a GitHub Action or a script JP runs).
+
+---
+
+## Notes and insights (things that are easy to forget; add to this)
+
+Hardware / bench
+- **Bench configs go stale** after ANY change to `nova_robot.yaml`; the tools refuse them. Fix:
+  `move.py make-config --leadscrews`. The configs also carry the config hash the tools match.
+- **Leadscrews need torque to break loose**: weak (0.4 N m) stalls them (2026-12-01), ~0.8 N m
+  was measured to move them on 2026-11-23, strong (2 N m) works. They are not back-drivable, so
+  they keep position across power cuts (3-turn test passed).
+- **After an e-stop the mcp251xfd CAN driver can crash** (kernel Oops, `ip link down` hangs).
+  Only a reboot fixes it; the node reports "TX STUCK".
+- **The leg is shared** (Skye runs it too). Two programs on one bus = chaos; check before running.
+- **Limits from a zero**: joint = sign * (motor - zero). Hip yaw: zero 177.43 deg (3.0967 rad),
+  cw (reversed). Measured range [a, b] gives limits sign*(a + 6 - zero) .. sign*(b - 6 - zero),
+  swapped if sign is -1. For +-L deg: range = [zero - L - 6, zero + L + 6].
+  (Claude got this wrong once by ignoring the reversed direction: check with
+  `mv.joint_limits()` instead of by hand.)
+
+Control
+- **PD lag ~ kd/kp, gravity sag = gravity/kp.** Hip pitch: 0.24 s and ~6 deg at 80 deg. The sim
+  has the same, the policy learned it: not a bug. Damping ratio (kd + b)/(2 sqrt(kp J)); hip yaw
+  with the sim gains ~0.5 -> small overshoot expected.
+- **Stiff loops belong in the motor.** A Pi-side loop at 200 Hz that moves the target behind the
+  joint rings on a light joint; the motor's internal loop does not. Same reason the leadscrew
+  uses the motor's speed loop.
+- **Passthrough = like the sim**: no ramp, no clamp, tracking fault off. Bench levels ramp.
+  Never send step targets to a passthrough config (move.py/bench_check refuse it).
+
+Identification
+- **Fit friction from up-vs-down sweeps** (gravity cancels), then inertia/gravity by least
+  squares. Fitting Fs*tanh(v) and b*v together is ill-conditioned (Fs +25 %, b negative in sim).
+- The simulator's plant (src/nova_sim/src/nova_sim_node.cpp, kPlant) has known true values: use it to check any new
+  analysis before trusting it on the leg.
+
+Working here (for Claude)
+- Simulator/tests only, `ROS_DOMAIN_ID=77 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`.
+- `pkill -f <pattern>` in the Bash tool can match its own shell (exit 144): harmless, check with
+  `pgrep -af` afterwards.
+- The simulator publishes observations WITHOUT header stamps: tools use arrival time.
+- `colcon build` must rebuild all three packages after a core header change (stale ABI once).
+
+Architecture decisions / ideas (2026-12-01, JP + Sourav)
+- **IMU + foot contacts go to the PI directly** (JP: NOT the Jetson). The Jetson is for VLA/LLM.
+- **Locomotion policy on the PI** next to the 200 Hz loop, as `.onnx` (ONNX Runtime on the CPU).
+  Not trained yet; the robot is not built yet. Latency win comes from co-location, not from
+  ros2_control. Conditions: benchmark the model on the Pi, observation built exactly like the
+  sim, policy thread on its own core below the control thread, action watchdog unchanged.
+- JP wants a **morphology-agnostic policy** (maybe teacher-student distillation; to be worked
+  out). Only the deployed STUDENT runs on the Pi: keep it small (MLP, or a small transformer /
+  graph net with one token per joint), export with fixed input shapes. A big teacher with
+  privileged info never leaves training. Benchmark any candidate on the Pi before committing.
+- ros2_control: OK as the front-end later (plugin already exists on the same core); its real
+  benefits are standard controllers / MoveIt for arms, not latency.
+- **IMUs**: Adafruit BNO085 (on-chip fusion, quaternion) + ICM-20948 (raw 9-DoF).
+  BNO085 game rotation vector (no magnetometer: motors distort it) as primary over **SPI** (Pi
+  I2C + BNO08x clock stretching = trouble); ICM-20948 on I2C as second source: gyro averaging
+  (~sqrt 2 less noise) + disagreement check (stop walking if they disagree). Both rigid on the
+  pelvis, axes = the sim's IMU frame. Measure their noise/latency and train with it.
+  Industrial upgrade if ever needed: MicroStrain CV7 / VectorNav VN-100 / Xsens MTi.
+
+### Pi 5 GPIO budget (PiCAN FD Duo Isolated fitted)
+Source: this Pi's `/boot/firmware/config.txt` (authoritative) + copperhilltech.com product page
+("Interrupt RX on GPIO25 and GPIO05"). The vendor user guide PDF link served a wrong file and the
+schematic has no readable text: confirm on the board before wiring. No HAT ID EEPROM detected
+(`/proc/device-tree/hat` absent).
+
+Used by the PiCAN (SPI0):
+| GPIO | header pin | use |
+|---|---|---|
+| 10 / 9 / 11 | 19 / 21 / 23 | SPI0 MOSI / MISO / SCLK (both MCP2518FD) |
+| 8 | 24 | SPI0 CE0 -> controller with interrupt GPIO25 (`mcp251xfd,spi0-0,...,interrupt=25`) |
+| 7 | 26 | SPI0 CE1 -> controller with interrupt GPIO5 (`mcp251xfd,spi0-1,...,interrupt=05`) |
+| 25 | 22 | interrupt, CE0 controller |
+| 5 | 29 | interrupt, CE1 controller |
+| 5V, 3V3, GND | 2,4 / 1,17 / several | power |
+
+Free for sensors (proposal, not wired yet):
+| GPIO | pin | proposal |
+|---|---|---|
+| 2 / 3 | 3 / 5 | I2C1 SDA / SCL (already on: `dtparam=i2c_arm=on`) -> ICM-20948 (+ an ADS1115 ADC for analog foot sensors if needed) |
+| 21 / 20 / 19 | 40 / 38 / 35 | SPI1 SCLK / MOSI / MISO -> BNO085 (needs `dtoverlay=spi1-1cs` or `spi1-2cs`, JP adds it) |
+| 18 | 12 | SPI1 CE0 -> BNO085 CS |
+| 23 / 24 | 16 / 18 | BNO085 INT / RESET |
+| 22 | 15 | ICM-20948 INT (optional) |
+| 6, 12, 13, 16, 17, 26, 27 | 31, 32, 33, 36, 11, 37, 13 | spare: foot-contact switches (digital) etc. |
+| 14 / 15 | 8 / 10 | UART (`enable_uart=1`, may be the console) - avoid for now |
+| 0 / 1 | 27 / 28 | ID EEPROM pins: leave free |
+Check: the PiCAN covers the 40-pin header -> a stacking header / pass-through is needed to reach
+these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi has none.
+
+---
+
+## Diary
+
+### 2026-12-01 night (Claude, JP away ~3 h): handoff-ready
+- traj_test on the real leg (policy level), all PASS: knee -20->-50 in 1.5 s lag 215/45 ms (down/up),
+  -5->-60 in 1 s lag 145/90 ms, final error up to 3.5 deg (sag); hip pitch -5->40 lag 295/145,
+  -5->80 in 1 s lag 280/165 ms, final 11 deg at 80 deg (gravity sag: G ~ 15 N m at the hip), torque
+  <= 40 % of the 40 N m cap: tracking is limited by the SIM GAINS, not torque. Hip yaw -30->30 in
+  0.8 s: lag ~88 ms, no overshoot. Lag is larger lifting against gravity than coming back down
+  (asymmetry = gravity + stiction). Simulator knee: lag 140 ms vs real 145 ms - the sim plant is
+  roughly right.
+- **One library, any limb**: node topics relative to its namespace (lower body stays /nova/...;
+  /joint_states -> /nova/joint_states), diagnostics name <ns>/controller + body_part, robot.name in
+  configs, launch arg namespace. Tools follow NOVA_NS / NOVA_CONFIG / NOVA_STATE; bench levels give
+  unknown joints a fraction of their cap (arms work); make-config --side. Example
+  `config/upper_body.example.yaml` (2 arms, 4 arm leadscrews, ids 17-28 so it can never drive a leg
+  motor - test Limbs.ArmIdsNeverOverlapTheLegIds). Real node checked in domain 77 with a fake CAN
+  name: /nova/upper/... topics + services, full-strength lock refuses enable.
+- **`nova_sim` package** (replaces learning/sim/sim.cpp): real controller + fake motors exported as
+  library nova_motor_core_sim; plant table + generic values for any limb; hard stops at the measured
+  ranges; observations stamped; any namespace.
+- Tests: 72 C++ (+ Limbs.*, SimPlant.*), 15 Python tool tests (tools/tests: configs, profiles,
+  identification on synthetic joints with known values incl. stiction, traj analysis),
+  `scripts/sim_smoke.sh` (3 end-to-end scenarios), `scripts/check_all.sh [--sim]`,
+  `.github/workflows/ci.yml` (NOT run yet: runs on the first push).
+- characterize: friction sign smoothing 0.05 -> 0.005 rad/s (it under-counted friction at the
+  slowest sweep; caught by the new synthetic test).
+- Docs for the team: CONTRIBUTING.md, docs/ARCHITECTURE.md (incl. 8 invariants), docs/TASKS.md
+  (streams U / S / J with done-when), README + lessons 6/7 updated.
+- Insights: the action watchdog is refreshed ONLY by revolute targets (a policy must send every
+  joint every step - documented). Background jobs of a non-interactive shell ignore SIGINT, and
+  killing `ros2 launch` may leave its node running: scripts start the node executable directly.
+- JP's real node (pid 7995, started ~22:05, domain 0) was still running at the end - not touched.
+
+### 2026-12-01 evening (leg back, JP on the bench)
+- move.py on strong: all good, leadscrews grow 0 -> 20 -> 0 mm fine (strong 2 N m), yaw +-90 OK.
+- bench_check strong: 20/20 PASS (report state/readings/bench_20261201-214140). Final errors up to
+  ~3 deg on hip pitch/roll/knee = gravity sag with the sim gains (expected). Hip yaw overshoot only
+  0.57 deg (sim predicted ~1.4): the real yaw is better damped. Leadscrews peak 0.9-1.3 N m moving
+  10 mm -> weak (0.4) and medium (1.0) are too low for them; proposal weak 1.2 / medium 1.5.
+- characterize knee (char_20261201-214459): first fit was garbage (R^2 0.42, b < 0). Cause 1:
+  **the real knee has stiction** - breakaway ~1.3 N m, only ~0.7 N m once moving (stick-slip at
+  0.05 rad/s, speed jumping to 0.36). Cause 2: acceleration from noisy velocity biased J to ~0.
+  Fixes in characterize.py: stiction (Stribeck) model used only when the data needs it, zero-phase
+  filtering of q/v/a/tau, J from the shakes (median), spread reported; `--reanalyse DIR` re-fits
+  saved CSVs. Re-validated on the simulator (true values recovered: Fs +-4 %, J +-11 %, gravity
+  exact; b is the weakest number, +-50 %). Knee now: J ~0.21 (shakes 0.16-0.21), friction moving
+  0.69 / breakaway 1.30, gravity 4.7 N m, R^2 0.74.
+- Insight: IsaacLab's friction (Fs*tanh(v/a) + b*v) cannot represent stiction. Tell the policy
+  side; maybe randomize friction_static between the moving and the breakaway value.
+- Limit brake warned during `all 0` (knee creeping onto its limit at 0.11 rad/s): harmless, but
+  noise that would also abort the tools -> warning now only above 0.5 rad/s.
+- Better J identification later: a pure-torque test (MIT kp = kd = 0 + torque feed-forward pulses)
+  would measure J directly; needs controller support (not there). Added to C-list thinking.
+
+### Team / architecture thoughts (JP, 2026-12-01)
+- Team: JP (only one with RL), Skye (sophomore), Abby + Paige (seniors). Seniors should NOT work
+  on lower-body-specific things: the same libraries will run the UPPER body on its own Pi.
+  -> the core must become limb-agnostic (it mostly is: config-driven) + namespaced instances.
+- Lower-body policy needs the arm joint positions (they move the centre of mass): share upper-body
+  state Pi -> Pi over wired Ethernet with timestamps; ~1-2 ms is fine vs a 20 ms policy step IF
+  the policy is trained with that delay (randomized) and the link has a watchdog.
+
+### 2026-12-01 later (Claude)
+- JP: hip yaw = +-90 deg. Range set to [81.43, 273.43] (zero 177.43 +- 96); verified with
+  `joint_limits()`: -90.00 .. +90.00. 67 tests pass. README limits updated.
+- Skye has the leg: hardware commands parked in "Waiting for the leg". Continuing the course
+  with JP (lesson part 2: safety layer) in the simulator only.
+
+
+### 2026-12-01 (Claude, JP away)
+Context: JP asked for friction/damping measurement tools, a notebook, and a library that does
+what the policy needs safely ("0 -> 1.5 rad in 1 s, correct acceleration, no crash into the
+hard stop"). Ideas came from Berkeley Humanoid's training repo (identified actuator model with
+friction + armature, default-pose randomization for calibration error, observation noise).
+
+Done (all tested in unit tests / simulator only, NOT on the leg):
+- **Limit brake** in the controller (`limitBrake()` in `controller.cpp`, config
+  `safety.limit_brake_decel: 30`, per joint `brake_decel`). Moving toward a limit, the target
+  stops short by the braking distance v^2/(2 decel); faster than the braking curve allows, the
+  MOTOR brakes (MIT velocity target = allowed speed, kd raised to cap/(1 rad/s), max 40).
+  First tried a Pi-side "virtual wall": it rang on a light joint (5 ms update), so the braking
+  moved into the motor's own loop. Model check: overrun past the limit 0.9 rad -> <= 0.06 rad
+  (hard stop is 0.105 past the limit), no ringing, light (0.02) and heavy (0.6 kg m^2) joints.
+  Tests: `LimitBrake.*` (4 new). In passthrough the policy's q* is otherwise untouched.
+- **`tools/characterize.py`**: per joint still / sweeps / shakes -> friction (from up-vs-down
+  sweeps, gravity cancels), then inertia + gravity by least squares; leadscrews: drag vs speed,
+  breakaway, minimum torque cap. Simulator check vs the true plant: Fs 1.04/0.80/0.51/1.21
+  (true 1.0/0.8/0.5/1.2), gravity 8.1/3.0 (8/3), J ~10 % high, b within ~30 %.
+  A single joint fit of friction+damping+inertia together was wrong (Fs +25 %, b negative):
+  two-stage fit fixed it.
+- **`tools/traj_test.py`**: smooth (min-jerk) or linear trajectory A -> B in T s at 50 Hz, like
+  a policy; reports lag, error, overshoot, peak speed/accel, torque, events. Verdict is about
+  safety; lag (~kd/kp) and gravity sag are reported, since the sim has them too.
+  Sim: hip pitch 0 -> 81.5 deg in 1 s: lag ~250 ms (kd/kp = 240 ms), 22 % torque, no
+  overshoot, sag 6.7 deg at 81.5 deg (8 N m gravity / kp 75).
+- **`policy` bench level** in `move.py make-config`: final-node behaviour (passthrough + soft
+  stop + limit brake) at the strong torque caps. move.py / bench_check.py refuse it (steps).
+- `tools/nova_link.py`: shared ROS plumbing for the scripted tools.
+- Simulator: fake motors now have Coulomb/viscous friction and gravity; `learning/sim` prints a
+  "true plant" table at start so characterize can be checked against it.
+- Regenerated `state/move_*.yaml` (needed after the config change; with `--leadscrews`, as JP's
+  last run).
+- `CLAUDE.md` + this notebook.
+
+Seen / decided:
+- 2026-12-01 bench: weak level (0.4 Nm) could not turn the leadscrews (jammed at soft start,
+  `grow` did nothing). Strong (2 Nm) works. -> item A4.
+- JP changed hip yaw's measured range to [84, 276] (~+-90 deg). His edit.
+- Open thought: the limit brake's default 30 rad/s^2 is conservative (a fast policy move near a
+  limit will be braked earlier than needed). Replace with measured values (A3/A4) before
+  policy runs.
+
+### 2026-11-24 and before
+See git history and README "Status and plan": leadscrews (direction, multi-turn state, trim,
+3-turn test), soft start from anywhere, CAN TX-stuck watchdog, IsaacLab spec (gains, caps,
+passthrough targets), hardware limits win over config, full-strength lock, bench_check,
+learning course.

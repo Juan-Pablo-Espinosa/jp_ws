@@ -109,7 +109,8 @@ class NovaControlNode : public rclcpp::Node {
 
     ctl_ = std::make_unique<nova::Controller>(cfg_, tr, cal, pstates);
 
-    RCLCPP_INFO(get_logger(), "config: %s (hash %s)", cfg_path_.c_str(), cfg_.config_hash.c_str());
+    RCLCPP_INFO(get_logger(), "%s on namespace %s - config: %s (hash %s)", cfg_.name.c_str(), get_namespace(),
+                cfg_path_.c_str(), cfg_.config_hash.c_str());
     if (cfg_.full_strength)
       RCLCPP_WARN(get_logger(), "FULL-STRENGTH config: enable is %s", allow_full_strength_
                   ? "ALLOWED (allow_full_strength:=true) - keep everyone clear of the robot"
@@ -126,21 +127,24 @@ class NovaControlNode : public rclcpp::Node {
     so.callback_group = cb_subs_;
 
     actions_sub_ = create_subscription<nova_msgs::msg::Actions>(
-        "/nova/actions", rclcpp::SensorDataQoS().keep_last(1),
+        "actions", rclcpp::SensorDataQoS().keep_last(1),
         [this](const nova_msgs::msg::Actions::SharedPtr m) { onActions(*m); }, so);
     estop_sub_ = create_subscription<std_msgs::msg::Bool>(
-        "/nova/estop", rclcpp::QoS(10).reliable(),
+        "estop", rclcpp::QoS(10).reliable(),
         [this](const std_msgs::msg::Bool::SharedPtr m) {
           if (m->data) {
             ctl_->request(Command::Estop);
-            RCLCPP_ERROR(get_logger(), "SOFTWARE E-STOP received on /nova/estop");
+            RCLCPP_ERROR(get_logger(), "SOFTWARE E-STOP received on %s/estop", get_namespace());
           }
         },
         so);
 
     // reliable + depth 1: compatible with both reliable and best-effort subscribers
-    obs_pub_ = create_publisher<nova_msgs::msg::Observation>("/nova/observations", rclcpp::QoS(1).reliable());
-    js_pub_ = create_publisher<sensor_msgs::msg::JointState>("/joint_states", rclcpp::QoS(1).reliable());
+    // Topic names are RELATIVE to the node's namespace: /nova (lower body, the default) gives
+    // /nova/actions, /nova/observations, /nova/control/<service>; an upper-body instance launched
+    // with namespace:=/nova/upper gets /nova/upper/... - same library, no clash on one network.
+    obs_pub_ = create_publisher<nova_msgs::msg::Observation>("observations", rclcpp::QoS(1).reliable());
+    js_pub_ = create_publisher<sensor_msgs::msg::JointState>("joint_states", rclcpp::QoS(1).reliable());
     diag_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/diagnostics", 10);
 
     addTrigger("enable", Command::Enable);
@@ -385,7 +389,7 @@ class NovaControlNode : public rclcpp::Node {
     diagnostic_msgs::msg::DiagnosticArray arr;
     arr.header.stamp = now();
     DiagnosticStatus ctl;
-    ctl.name = "nova/controller";
+    ctl.name = diagPrefix() + "/controller";   // tools match the config hash by this name
     ctl.hardware_id = "raspberry-pi";
     ctl.level = s.mode == nova::RobotMode::Damp ? DiagnosticStatus::WARN : DiagnosticStatus::OK;
     if (!stats_.realtime) ctl.level = std::max<uint8_t>(ctl.level, DiagnosticStatus::WARN);
@@ -397,6 +401,7 @@ class NovaControlNode : public rclcpp::Node {
     ctl.values.push_back(kv("realtime", stats_.realtime ? "yes" : "NO"));
     ctl.values.push_back(kv("last_event", s.last_event));
     ctl.values.push_back(kv("config_hash", cfg_.config_hash));
+    ctl.values.push_back(kv("body_part", cfg_.name));
     {
       std::lock_guard<std::mutex> lk(lat_mtx_);
       char b[96];
@@ -416,7 +421,7 @@ class NovaControlNode : public rclcpp::Node {
     arr.status.push_back(ctl);
     for (const auto& b : s.buses) {
       DiagnosticStatus st;
-      st.name = "nova/bus/" + b.name;
+      st.name = diagPrefix() + "/bus/" + b.name;
       st.hardware_id = b.interface;
       if (!b.enabled) {
         st.level = DiagnosticStatus::OK;
@@ -442,7 +447,7 @@ class NovaControlNode : public rclcpp::Node {
     }
     for (const auto& m : s.motors) {
       DiagnosticStatus st;
-      st.name = "nova/motor/" + m.name;
+      st.name = diagPrefix() + "/motor/" + m.name;
       st.hardware_id = m.bus + "/id" + std::to_string(m.id) + " " + m.model;
       st.message = m.status;
       if (!m.active) st.level = DiagnosticStatus::OK;
@@ -516,6 +521,13 @@ class NovaControlNode : public rclcpp::Node {
       return r;
     }
     return f.get();
+  }
+
+  // "/nova" -> "nova", "/nova/upper" -> "nova/upper" (diagnostics names, unique per instance)
+  std::string diagPrefix() const {
+    std::string ns = get_namespace();
+    while (!ns.empty() && ns.front() == '/') ns.erase(ns.begin());
+    return ns.empty() ? "nova" : ns;
   }
 
   void addTrigger(const std::string& name, Command c) {

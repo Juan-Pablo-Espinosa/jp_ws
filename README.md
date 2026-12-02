@@ -7,7 +7,20 @@ ROS 2 topics. Independent from `~/gr0x-motor` and `~/gr0x_robot_ws`; do not modi
 
 **Learning the system? Start with [`learning/`](learning/README.md)** (7 lessons, exercises with self-checks, a simulator - no robot needed).
 
-**New here? Read [Status and plan](#status-and-plan-2026-11-22) and [Rules for working on
+**Team: start with [`CONTRIBUTING.md`](CONTRIBUTING.md)** (setup, workflow, hardware rules),
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (how it fits, interfaces, invariants) and
+[`docs/TASKS.md`](docs/TASKS.md) (who could do what). Check everything without hardware:
+`scripts/check_all.sh --sim` (CI runs the same on every pull request).
+
+**What is left, the diary, the latest thinking: [`docs/NOTEBOOK.md`](docs/NOTEBOOK.md).** Working
+rules for people and Claude: [`CLAUDE.md`](CLAUDE.md).
+
+**One library, any limb.** This repo's `nova_robot.yaml` is the LOWER body (namespace `/nova`).
+The same packages run the upper body on its own Pi with its own config and namespace
+(`config/upper_body.example.yaml`, `namespace:=/nova/upper`; tools follow `NOVA_NS`,
+`NOVA_CONFIG`, `NOVA_STATE`). The simulator `nova_sim` runs any of them without hardware.
+
+**New here? Read [Status and plan](#status-and-plan-2026-11-24) and [Rules for working on
 the hardware](#rules-for-working-on-the-hardware) first.** The rest of this file is reference.
 
 ```
@@ -64,15 +77,17 @@ Joint directions follow the sim/URDF (seen from the robot):
 - **Full-strength lock:** `nova_robot.yaml` refuses `enable` unless launched with `allow_full_strength:=true`; bench configs are capped.
 - **Acceleration limits** on bench/ramped targets (no 0.1 -> 90 deg jumps); unnecessary DAMPs removed (a slow or jammed leadscrew holds instead of DAMPing the robot).
 - `tools/bench_check.py`: repeatable PASS/FAIL hardware check (overshoot, final error, settle, torque). In the sim hip yaw overshoots ~1.4 deg on a 5 deg step with the sim gains - to be measured on the real leg.
-- Unit tests: 63, all passing. Course for new people in [`learning/`](learning/README.md).
+- **Limit brake** (2026-12-01): fast moves toward a limit brake in time instead of hitting the hard stop. `characterize.py` (friction / inertia / noise) and `traj_test.py` (policy-like moves), simulator-tested only so far.
+- Unit tests: 67, all passing. Course for new people in [`learning/`](learning/README.md).
 - Seen once: at the weak level, lifting the leg made hip pitch lag 20 deg behind its target -> tracking-error fault -> DAMP. Correct behaviour; use medium/strong for test moves.
 
 ### Current joint limits (right leg, from the measured hardware ranges)
-hip pitch -84.5..+83.5 deg, hip roll -94.8..+18.2 deg, hip yaw -131.6..+126.4 deg, knee -99.5..+0.5 deg.
+hip pitch -84.5..+83.5 deg, hip roll -94.8..+18.2 deg, hip yaw -90.0..+90.0 deg (JP 2026-12-01), knee -99.5..+0.5 deg.
 Each limit is the MEASURED hardware range minus 6 deg of margin (config min/max only for joints never measured).
 
 ### Next steps, in order
 1. **`bench_check.py` on the real leg** with `state/move_weak.yaml`, then medium, then strong. Keep the reports (`state/readings/bench_*`). Check the hip yaw overshoot.
+   Then `characterize.py` (strong, twice) and `traj_test.py` (policy level). The full ordered list, with who does what, is in [`docs/NOTEBOOK.md`](docs/NOTEBOOK.md#what-is-left-the-full-list-in-order).
 2. **Ankle (15, 16).**
    - Map the 2-motor parallel ankle to the sim's pitch/roll joints. Needs a photo or sketch of the linkage and the sim's ankle joint definition.
    - Then check directions, measure ranges and enable the motors.
@@ -118,17 +133,25 @@ Source the workspace first (`source ~/jp_ws/install/setup.bash`).
 | `check_bus.py` | finds which ids answer on which bus and how reliably | no |
 | `slow_test.py make-config` / `run --joint J --limit 5` | weak sweep of one joint, 0 -> +limit -> -limit -> 0, hold SPACE to move, stops on contact | yes, weak |
 | `bench_check.py [--amp 5] [--screw-mm 10] [--joints knee,...]` | safe, repeatable hardware check: small moves around the default pose, measures overshoot / final error / settle time / torque, PASS or FAIL, report in `state/readings/bench_*` | yes, small |
+| `characterize.py [--joints knee] [--amp 15] [--screw-mm 20] [--plan]` / `--reanalyse DIR` | measures each joint, leg hanging free: friction (moving + breakaway/stiction + viscous), inertia, gravity, sensor noise, a `brake_decel` for the limit brake; leadscrews: drag vs speed and the torque cap they need. Report + `params.yaml` (numbers for the policy sim) in `state/readings/char_*`. Best on `move_strong.yaml` | yes, ~6 min, inside the limits |
+| `traj_test.py JOINT FROM TO SECONDS [--profile minjerk\|linear]` | a policy-like smooth move (e.g. `knee 0 -60 1.0`) sent at 50 Hz; measures lag, error, overshoot, peak speed/accel, torque, limit-brake/fault events. On `move_policy.yaml` = the final node's behaviour at reduced torque | yes |
+| `scripts/check_all.sh [--sim]` | build + all C++ tests + tool tests + course solutions (+ the simulator end-to-end smoke test). Run before every pull request | no |
+| `ros2 launch nova_sim nova_sim.launch.py [config_file:=...] [namespace:=...]` | the simulator: real controller + simulated motors (inertia, friction, gravity, hard stops; true values printed). ALWAYS with `ROS_DOMAIN_ID=77 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` | no (simulated) |
 | `leadscrew_trim.py JOINT MM` | shift a leadscrew's 0 mm point (negative = shorter), node stopped | no |
 | `move.py make-config [--leadscrews]`, then `move.py [--speed 10]` | type `knee -10`, `hip_yaw 5`, `upper 5` (mm), `all 0` (every joint and leadscrew), `grow 40 50` (both leadscrews to 40 mm at 50 % of the level's top speed, smooth, together), `show`, `off` | yes |
 
 `move.py` levels (generated to `state/move_<level>.yaml`, right hip + knee only, rest unpowered;
 edit the `LEVELS` table at the top of `move.py`):
 
-| level | torque cap hip pitch / roll / yaw / knee | stiffness | max speed | lag fault |
+| level | torque cap hip pitch / roll / yaw / knee | stiffness | targets | lag fault |
 |---|---|---|---|---|
-| weak | 12 / 12 / 5 / 8 Nm | kp x1 (sim) | 11 deg/s | 20 deg |
-| medium | 22 / 15 / 7 / 22 Nm | kp x2 | 46 deg/s | 23 deg |
-| strong | 40 / 20 / 11 / 40 Nm | kp x3 | 86 deg/s | 26 deg |
+| weak | 12 / 12 / 5 / 8 Nm | sim kp/kd | ramped, max 11 deg/s | 20 deg |
+| medium | 22 / 15 / 7 / 22 Nm | sim kp/kd | ramped, max 46 deg/s | 23 deg |
+| strong | 40 / 20 / 11 / 40 Nm | sim kp/kd | ramped, max 86 deg/s | 26 deg |
+| policy | 40 / 20 / 11 / 40 Nm | sim kp/kd | **like the final node**: straight to the PD + soft stop + limit brake | off |
+
+`policy` is for `traj_test.py` / `characterize.py` (smooth trajectories). `move.py` and
+`bench_check.py` refuse it: their typed / step targets would reach the PD as steps.
 
 With `--leadscrews` the two right leadscrews are powered too (motor torque cap / top speed:
 weak 0.4 Nm / 5 mm/s, medium 1.0 / 15, strong 2.0 / 30; always 2 mm/s within 3 mm of either end,
@@ -205,12 +228,16 @@ Modes: `DISABLED -> ENABLING -> SOFT_START -> STANDBY <-> ACTIVE`, any fault -> 
 
 ## Topics and services
 
+All names below are for the lower body (namespace `/nova`). Another instance (e.g. the upper
+body, `namespace:=/nova/upper`) has the same names under its own namespace. Since 2026-12-01
+`joint_states` is also namespaced: `/nova/joint_states` (was `/joint_states`).
+
 | | name | type |
 |---|---|---|
-| sub | `/nova/actions` | `nova_msgs/Actions`: `name[]`, `position[]`. Revolute in **rad** (joint space, ankle as pitch/roll), prismatic in **mm**. Any subset; missing joints keep their target. |
+| sub | `/nova/actions` | `nova_msgs/Actions`: `name[]`, `position[]`. Revolute in **rad** (joint space, ankle as pitch/roll), prismatic in **mm**. Any subset; missing joints keep their target. **Only revolute targets refresh the 100 ms action watchdog**: a policy sends every joint every step. |
 | sub | `/nova/estop` | `std_msgs/Bool` (true = latch) |
 | pub | `/nova/observations` | `nova_msgs/Observation`, every tick (200 Hz), `source: "motors"`, stamped at measurement. Joints (pos/vel/effort/target/requested/valid) in `observation_order`, raw motors (pos/vel/torque/temp/fault flags/mode/online/enabled), controller mode. The sensors node publishes the IMU/contacts on the **same topic** with `source: "sensors"`; subscribers keep the latest message per source. |
-| pub | `/joint_states` | `sensor_msgs/JointState` (prismatic in metres) for RViz/tools |
+| pub | `/nova/joint_states` | `sensor_msgs/JointState` (prismatic in metres) for RViz/tools |
 | pub | `/diagnostics` | 1 Hz: loop timing, bus stats, one readable status line per motor |
 | srv | `/nova/control/{enable,arm,disarm,damp,disable,estop,clear_estop,clear_faults,blackbox}` | `std_srvs/Trigger` |
 | srv | `/nova/control/{calibrate_zero,prismatic_set_zero}` | `nova_msgs/JointNames` |
@@ -232,7 +259,7 @@ Matches the IsaacLab training (policy model_4250, spec 2026-11-23):
   ramped, exactly like the sim (which saturates torque at the cap). Protection: torque caps
   (RS04 120, RS03 60, RS06 36, RS02 17 N*m), a **soft stop** (within `soft_stop_zone` of a joint
   limit the part of q\* beyond it fades out, so nothing pushes into the hardware stop),
-  over-speed / out-of-range faults, `WARNING ... target jumped` for jumps > 0.5 rad. The
+  a **limit brake** (below), over-speed / out-of-range faults, `WARNING ... target jumped` for jumps > 0.5 rad. The
   tracking-error fault is off for passthrough targets (a large gap is normal there).
   The bench tools generate configs with `limited` (clamped + ramped targets).
 * Gains and default pose in `nova_robot.yaml` are the SIM values; do not tune them on the robot.
@@ -271,6 +298,13 @@ Set `enabled: false` on a bus (or a single motor) to run without it.
 * **Faults** (motor fault bits, motor left Run mode, lost feedback for 50 ms, over-temperature,
   joint outside range, tracking error, **over-speed**, leadscrew out of travel, another
   program on the bus) -> the **whole robot** goes to DAMP.
+* **Limit brake** (revolute joints, STANDBY/ACTIVE; `safety.limit_brake_decel`, per joint
+  `brake_decel`, rad/s^2): a joint moving toward a limit needs v^2 / (2 decel) to stop. Its target
+  stops short of the limit by that distance, and if it is faster than it could stop in time the
+  motor itself brakes (MIT velocity target = the allowed speed, kd raised). A fast policy move
+  ends AT the limit instead of in the hard stop (model: overrun 0.9 rad -> < 0.06 rad; the hard
+  stop is 6 deg past the limit). At rest nothing changes. Event `WARNING ... limit brake`.
+  Default 30 rad/s^2 is conservative: replace with the values from `characterize.py`.
 * **Over-speed**: a revolute/ankle joint measured faster than `joint_velocity_limit` (15 rad/s)
   for 15 ms, or any motor whose speed reading is pinned at its model maximum (the reading
   saturates there, so the real speed is unknown) -> fault. Catches runaways and wrong

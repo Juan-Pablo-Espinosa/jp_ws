@@ -1,0 +1,29 @@
+# Every push and pull request: build everything, run all unit tests, the tool tests, the course
+# solutions and the simulator end-to-end smoke test - exactly `scripts/check_all.sh --sim`.
+# No hardware anywhere. A red CI = do not merge.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    container: ros:jazzy-ros-base
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y python3-numpy python3-yaml python3-colcon-common-extensions
+          rosdep update --rosdistro jazzy
+          rosdep install --from-paths src --ignore-src -y --rosdistro jazzy
+
+      - name: Build + all checks + simulator smoke test
+        shell: bash
+        run: scripts/check_all.sh --sim

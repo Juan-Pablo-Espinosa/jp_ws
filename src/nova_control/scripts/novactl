@@ -14,6 +14,7 @@
         controller damps after 100 ms without actions. Prismatic joints move in STANDBY too.
 """
 import argparse
+import os
 import math
 import sys
 import time
@@ -26,14 +27,16 @@ from std_srvs.srv import Trigger
 from nova_msgs.msg import Actions, Observation
 from nova_msgs.srv import JointNames
 
+NS = '/' + os.environ.get('NOVA_NS', '/nova').strip('/')   # which instance (/nova = lower body)
+
 TRIGGERS = ['enable', 'arm', 'disarm', 'damp', 'disable', 'estop', 'clear_estop', 'clear_faults',
             'blackbox']
 
 
 def call(node, srv_type, name, req, timeout=3.0):
-    cli = node.create_client(srv_type, f'/nova/control/{name}')
+    cli = node.create_client(srv_type, f'{NS}/control/{name}')
     if not cli.wait_for_service(timeout_sec=timeout):
-        print(f'service /nova/control/{name} not available - is nova_control running?')
+        print(f'service {NS}/control/{name} not available - is nova_control running? (NOVA_NS={NS})')
         return False
     fut = cli.call_async(req)
     rclpy.spin_until_future_complete(node, fut, timeout_sec=timeout)
@@ -56,7 +59,7 @@ def status(node, once):
     def cb(m):
         if m.source == 'motors':
             latest['m'] = m
-    node.create_subscription(Observation, '/nova/observations', cb, qos)
+    node.create_subscription(Observation, f'{NS}/observations', cb, qos)
     try:
         while rclpy.ok():
             t0 = time.time()
@@ -94,7 +97,7 @@ def move(node, pairs, rate, seconds):
     names = pairs[0::2]
     values = [float(v) for v in pairs[1::2]]
     qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
-    pub = node.create_publisher(Actions, '/nova/actions', qos)
+    pub = node.create_publisher(Actions, f'{NS}/actions', qos)
     print(f'publishing {dict(zip(names, values))} at {rate} Hz '
           f'({"until Ctrl+C" if seconds <= 0 else f"for {seconds} s"})')
     t0 = time.time()

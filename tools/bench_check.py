@@ -30,7 +30,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 mv = importlib.machinery.SourceFileLoader('move_tool', os.path.join(HERE, 'move.py')).load_module()
-OUT = os.environ.get('NOVA_READINGS', os.path.expanduser('~/jp_ws/state/readings'))
+OUT = os.environ.get('NOVA_READINGS', os.path.join(mv.STATE, 'readings'))
 
 
 def analyse(samples, start, goal, is_screw, cap):
@@ -105,14 +105,16 @@ def main():
 
     def on_diag(msg):
         for d in msg.status:
+            if d.name != mv.diag_name():
+                continue
             for kv in d.values:
                 if kv.key == 'config_hash':
                     st['hash'] = kv.value
 
-    node.create_subscription(Observation, '/nova/observations', on_obs, be)
+    node.create_subscription(Observation, mv.topic('observations'), on_obs, be)
     node.create_subscription(DiagnosticArray, '/diagnostics', on_diag, 10)
-    pub = node.create_publisher(Actions, '/nova/actions', be)
-    cli = {n: node.create_client(Trigger, '/nova/control/' + n) for n in ('enable', 'arm', 'damp', 'disable')}
+    pub = node.create_publisher(Actions, mv.topic('actions'), be)
+    cli = {n: node.create_client(Trigger, mv.topic('control/') + n) for n in ('enable', 'arm', 'damp', 'disable')}
     ex = SingleThreadedExecutor()
     ex.add_node(node)
     closing = threading.Event()
@@ -172,6 +174,9 @@ def main():
             sys.exit('the node must run a BENCH config from  tools/move.py make-config  (it runs %s)' % (cfg or 'an unknown config'))
         if os.path.getmtime(mv.MAIN) > os.path.getmtime(cfg):
             sys.exit('nova_robot.yaml changed after %s was made: run move.py make-config again' % os.path.basename(cfg))
+        if mv.is_passthrough(cfg):
+            sys.exit('%s has no target ramp: bench_check\'s steps would hit the PD as steps. Use weak/medium/strong.'
+                     % os.path.basename(cfg))
         limits = mv.joint_limits(cfg)
         with open(cfg) as f:
             caps = {n: m['torque_limit'] for n, m in yaml.safe_load(f)['motors'].items()}

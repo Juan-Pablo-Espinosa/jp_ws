@@ -23,6 +23,15 @@ struct SimMotor {
   double v = 0.0;
   double inertia = 0.02;
   double ext_torque = 0.0;  // e.g. gravity / load
+  // plant model (all 0 = the old ideal motor; learning/sim sets a realistic leg)
+  double friction_static = 0.0;   // N*m Coulomb friction / stiction (cogging included)
+  double friction_viscous = 0.0;  // N*m per rad/s (on top of the fixed 0.05)
+  double gravity = 0.0;           // N*m: gravity torque = -gravity * sin(x - gravity_zero)
+  double gravity_zero = 0.0;      // output angle where the link hangs straight down
+  // mechanical hard stops (output angle x, rad; NAN = none): a stiff damped spring beyond them
+  double wall_lo = NAN, wall_hi = NAN;
+  double wall_k = 400.0, wall_c = 8.0;  // N*m/rad, N*m*s/rad
+  double wall_hits = 0.0;               // deepest penetration seen (rad) - for tests / reports
   bool stuck = false;       // mechanically blocked
   double v_report_offset = 0.0;  // added to the REPORTED speed only (sensor noise)
   double pos_report_override = NAN;  // if set: the REPORTED position (bogus frame after a power cut)

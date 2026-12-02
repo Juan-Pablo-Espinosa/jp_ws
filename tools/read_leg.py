@@ -33,8 +33,8 @@ import time
 
 import yaml
 
-CONFIG = os.path.expanduser('~/jp_ws/src/nova_control/config/nova_robot.yaml')
-OUT_ROOT = os.path.expanduser('~/jp_ws/state/readings')
+CONFIG = os.path.expanduser(os.environ.get('NOVA_CONFIG', '~/jp_ws/src/nova_control/config/nova_robot.yaml'))
+OUT_ROOT = os.path.join(os.path.expanduser(os.environ.get('NOVA_STATE', '~/jp_ws/state')), 'readings')
 
 HOST = 0xFD
 T_FEEDBACK, T_STOP, T_READ, T_FAULT = 2, 4, 17, 21

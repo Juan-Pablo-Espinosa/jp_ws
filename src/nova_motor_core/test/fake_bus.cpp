@@ -139,8 +139,30 @@ void FakeBus::step(double dt) {
         t = s.kp * (s.p_cmd - s.reported()) + s.kd * (s.v_cmd - s.v) + s.t_ff;
         t = std::max(-static_cast<double>(s.limit_torque), std::min<double>(s.limit_torque, t));
       }
-      t += s.ext_torque - 0.05 * s.v;
-      s.v += t / s.inertia * (dt / n);
+      t += s.ext_torque - (0.05 + s.friction_viscous) * s.v - s.gravity * std::sin(s.x - s.gravity_zero);
+      if (s.x > s.wall_hi) {
+        t -= s.wall_k * (s.x - s.wall_hi) + s.wall_c * std::max(0.0, s.v);
+        s.wall_hits = std::max(s.wall_hits, s.x - s.wall_hi);
+      } else if (s.x < s.wall_lo) {
+        t += s.wall_k * (s.wall_lo - s.x) - s.wall_c * std::min(0.0, s.v);
+        s.wall_hits = std::max(s.wall_hits, s.wall_lo - s.x);
+      }
+      if (s.friction_static > 0.0) {
+        if (std::abs(s.v) < 1e-4 && std::abs(t) <= s.friction_static) {  // sticking
+          s.v = 0.0;
+          continue;
+        }
+        const double dir = std::abs(s.v) >= 1e-4 ? (s.v > 0 ? 1.0 : -1.0) : (t > 0 ? 1.0 : -1.0);
+        t -= dir * s.friction_static;
+        const double v_new = s.v + t / s.inertia * (dt / n);
+        if (std::abs(s.v) >= 1e-4 && v_new * s.v < 0.0) {  // friction stops it, never reverses it
+          s.v = 0.0;
+          continue;
+        }
+        s.v = v_new;
+      } else {
+        s.v += t / s.inertia * (dt / n);
+      }
       s.x += s.v * (dt / n);
     }
     (void)tau;

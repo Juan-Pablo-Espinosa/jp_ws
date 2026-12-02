@@ -1,5 +1,11 @@
 # First-hardware bench tests (in this order)
 
+Works for ANY limb: for the arms set `NOVA_NS=/nova/upper NOVA_CONFIG=<arm config>
+NOVA_STATE=~/jp_ws/state/upper` in every terminal (docs/ARCHITECTURE.md section 3). After the
+steps below, the scripted checks are: `tools/bench_check.py` (PASS/FAIL), `tools/characterize.py`
+(friction / inertia / noise, run twice), `tools/traj_test.py` on the `policy` level (README "Bench
+tools"). Try every step in the simulator first (`ros2 launch nova_sim nova_sim.launch.py`).
+
 Rules for every test: one leg only, leg hanging free on the gantry, hardware e-stop in hand,
 low torque limits (the config defaults), `novactl status` open in a second terminal,
 `ros2 topic echo /diagnostics` in a third. Stop at the first surprise. After ANY surprise run `novactl blackbox` (or look in

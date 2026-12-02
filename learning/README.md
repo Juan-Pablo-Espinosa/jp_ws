@@ -16,6 +16,7 @@ you can break anything in here without consequences.
 | 5 | [Safety: faults, DAMP, watchdogs, black box](05_safety.md) | `exercises/ex05_blackbox.py` |
 | 6 | [ROS 2 interface, the policy, ros2_control](06_ros_and_policy.md) | `exercises/ex06_obs_printer.py` (runs against the simulator) |
 | 7 | [Testing: unit tests, simulator, bench](07_testing.md) | `exercises/ex07_cpp_test/` (write a real C++ test) |
+| 8 | [Measuring the real leg: friction, inertia, PD lag, the limit brake](08_measuring_the_leg.md) | `exercises/ex08_limit_brake.py`, `ex09_friction_fit.py` |
 | - | [quiz.md](quiz.md) | answers at the bottom |
 
 How to work an exercise:

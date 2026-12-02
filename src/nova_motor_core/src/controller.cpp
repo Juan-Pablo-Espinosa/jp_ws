@@ -68,6 +68,42 @@ void rampStep(double goal, double goal_v, double vmax, double amax, double dt, d
     pos = next;
   }
 }
+// Limit brake. Moving toward a limit at speed v, a joint needs v^2 / (2 decel) to stop. Two parts:
+//   1. the limit its TARGET may reach moves in by that braking distance (soft stop at hi_eff), so
+//      the PD stops pulling toward the limit in time;
+//   2. faster than the braking curve allows (v > sqrt(2 decel d) + 0.1, d = distance left): the
+//      MOTOR brakes - MIT velocity target = the allowed speed, kd raised to tau_cap / (1 rad/s)
+//      (at most kBrakeKdMax).
+//      Done inside the motor's own fast loop, so it is stable even for a light joint (a Pi-side
+//      position "wall" updated every 5 ms rings on a bare motor).
+// At rest nothing changes, so holding and slow moves are untouched.
+// Upper bound for the braking kd: a light joint (bare motor) with a very high kd rings even in the
+// motor's fast loop (checked in a model at 2 kHz down to 0.02 kg*m^2).
+constexpr double kBrakeKdMax = 40.0;
+struct BrakeCmd {
+  double target;
+  double v_cmd = 0.0;
+  double kd = 0.0;
+  bool damping = false;  // part 2 active
+};
+BrakeCmd limitBrake(double target, double q, double v, double lo, double hi, double decel, double zone,
+                    double tau_cap, double kd, double kd_max) {
+  BrakeCmd b{target, 0.0, kd, false};
+  if (!(decel > 0) || !std::isfinite(q) || !std::isfinite(v) || !std::isfinite(target) || v == 0.0) return b;
+  const double s = v > 0 ? 1.0 : -1.0;
+  const double d_stop = v * v / (2.0 * decel);
+  if (s > 0 && target > hi - d_stop) b.target = softStop(target, q, lo, hi - d_stop, zone);
+  if (s < 0 && target < lo + d_stop) b.target = softStop(target, q, lo + d_stop, hi, zone);
+  const double left = s > 0 ? hi - q : q - lo;
+  const double v_allowed = std::sqrt(2.0 * decel * std::max(left, 0.0));
+  if (std::abs(v) > v_allowed + 0.1) {
+    b.damping = true;
+    b.v_cmd = s * v_allowed;
+    b.kd = std::max(kd, std::min({tau_cap / 1.0, kd_max, kBrakeKdMax}));
+  }
+  return b;
+}
+
 std::string fmt(double v, int prec = 3) {
   char b[64];
   std::snprintf(b, sizeof(b), "%.*f", prec, v);
@@ -1505,7 +1541,6 @@ void Controller::setDamping(MotorRt& m, double kd) {
 void Controller::setHoldBrake(MotorRt& m, double kd) { setDamping(m, kd); }
 
 void Controller::computeCommands(TimePoint now) {
-  (void)now;
   for (auto& m : motors_) m.send_mit = false;
   const bool stiff = mode_ == RobotMode::SoftStart || mode_ == RobotMode::Standby ||
                      mode_ == RobotMode::Active;
@@ -1535,6 +1570,26 @@ void Controller::computeCommands(TimePoint now) {
     m.c_vel = 0.0f;  // the sim's PD uses zero target velocity
     m.c_kp = static_cast<float>(m.cfg->joint.kp);
     m.c_kd = static_cast<float>(m.cfg->joint.kd);
+    // limit brake: aims short of the limit by the braking distance; brakes in the motor if too fast
+    j.braking = false;
+    if ((mode_ == RobotMode::Standby || mode_ == RobotMode::Active) && cfg_.safety.limit_brake_decel > 0) {
+      const double decel = j.jp->brake_decel > 0 ? j.jp->brake_decel : cfg_.safety.limit_brake_decel;
+      const BrakeCmd b = limitBrake(j.target, j.pos, j.vel, j.jp->min, j.jp->max, decel,
+                                    cfg_.safety.soft_stop_zone, m.cfg->torque_limit, m.cfg->joint.kd,
+                                    m.spec->kd_max);
+      if (b.target != j.target && rawFromTheta(m, *m.zero + m.cfg->sign * b.target, raw)) m.c_pos = raw;
+      if (b.damping) {
+        m.c_vel = static_cast<float>(m.cfg->sign * b.v_cmd);
+        m.c_kd = static_cast<float>(b.kd);
+        j.braking = true;
+        // warn only for a real save (fast); creeping onto a limit at 0.1 rad/s is routine
+        if (std::abs(j.vel) > 0.5 && ms(now, j.last_brake_warn) > 1000.0) {
+          j.last_brake_warn = now;
+          event("WARNING: " + j.name + " limit brake: moving " + fmt(j.vel, 2) + " rad/s, " +
+                fmt(j.vel > 0 ? j.jp->max - j.pos : j.pos - j.jp->min, 3) + " rad from its limit");
+        }
+      }
+    }
   }
 
   // ---- ankles

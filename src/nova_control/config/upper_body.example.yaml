@@ -1,0 +1,146 @@
+# =====================================================================================
+#  NOVA UPPER BODY - EXAMPLE / TEMPLATE (2026-12-01). NOT a real robot yet.
+# =====================================================================================
+#  The same library runs the upper body on its own Raspberry Pi. This file shows how: two arms,
+#  each with revolute joints and leadscrew (prismatic) segments that work like the legs' ones.
+#  EVERY number here is a PLACEHOLDER (models, ids, directions, ranges, gains): copy this file to
+#  upper_body.yaml and fill it in from the real arm, step by step, exactly like the leg was done
+#  (README "Status and plan", docs/BENCH_TESTS.md).
+#
+#  Run it (on the upper-body Pi):
+#    ros2 launch nova_control nova_control.launch.py config_file:=<upper_body.yaml> namespace:=/nova/upper
+#    export NOVA_NS=/nova/upper NOVA_CONFIG=<upper_body.yaml>      # for every tool (move.py, ...)
+#  Try it in the simulator (any machine, nothing moves):
+#    ros2 launch nova_sim nova_sim.launch.py config_file:=$HOME/jp_ws/src/nova_control/config/upper_body.example.yaml namespace:=/nova/upper
+#
+#  CAN ids 17-28 ON PURPOSE: the legs use 1-16. If this file is ever started on the leg's Pi by
+#  mistake, it cannot command a leg motor. Keep arm ids away from 1-16.
+# =====================================================================================
+
+robot:
+  name: upper_body
+  rate_hz: 200
+  full_strength: true           # like the leg: `enable` needs allow_full_strength:=true; bench via move.py configs
+  motor_native_positive: ccw
+  calibration_file: ~/jp_ws/calibration/upper_body_calibration.yaml   # its own zeros
+  state_dir: ~/jp_ws/state/upper                                      # its own leadscrew state / readings
+  rt:
+    priority: 80
+    cpu: 3
+    lock_memory: true
+
+buses:
+  left_arm:
+    interface: can1
+    enabled: true
+  right_arm:
+    interface: can0
+    enabled: true
+
+safety:
+  action_timeout_ms: 100
+  on_action_timeout: damp
+  motor_can_timeout_ms: 200
+  feedback_lost_ms: 50
+  offline_after_ms: 500
+  disabled_poll_hz: 50
+  enable_reply_timeout_ms: 25
+  enable_retries: 3
+  soft_start_s: 3.0
+  soft_start_max_rate: 0.1
+  action_jump_warn: 0.5
+  policy_targets: passthrough   # the arm policy's q* straight to the PD, like the sim
+  soft_stop_zone: 0.1
+  limit_brake_decel: 30.0
+  temperature_warn_c: 70.0
+  temperature_fault_c: 85.0
+  position_hard_margin: 0.15
+  branch_slack: 0.30
+  auto_revive: true
+  max_revive_attempts: 5
+  estop_disable_after_s: 3.0
+  joint_velocity_limit: 15.0
+  blackbox_seconds: 4.0
+  blackbox_post_s: 1.0
+
+# Plain motor degrees as tools/read_leg.py shows them (it reads any bus). null = not measured.
+measured_ranges_deg:
+  margin: 6.0
+  left_shoulder_pitch: null
+  left_shoulder_roll: null
+  left_shoulder_yaw: null
+  left_elbow_pitch: null
+  right_shoulder_pitch: null
+  right_shoulder_roll: null
+  right_shoulder_yaw: null
+  right_elbow_pitch: null
+
+x-gains:
+  # PLACEHOLDERS - take them from the arm policy's IsaacLab config (like the leg's SIM values).
+  shoulder: &shoulder
+    {min: -1.50, max: 1.50, default: 0.0, kp: 40.0, kd: 2.0, max_rate: 5.0, max_accel: 60.0, damping_kd: 2.0, max_tracking_error: 0.5}
+  shoulder_yaw: &shoulder_yaw
+    {min: -1.20, max: 1.20, default: 0.0, kp: 20.0, kd: 1.0, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.5}
+  elbow: &elbow
+    {min: -1.50, max: 0.10, default: -0.3, kp: 30.0, kd: 1.5, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.5}
+  arm_leadscrew: &arm_leadscrew
+    lead_mm: 8.0
+    min_mm: 0.0
+    max_mm: 40.0              # PLACEHOLDER: measure the real travel, keep it short of the hardware
+    target_margin_mm: 0.0
+    default_mm: 0.0
+    hard_limit_margin_mm: 1.5
+    max_speed_mm_s: 20.0
+    slow_zone_mm: 3.0
+    slow_speed_mm_s: 2.0
+    position_gain: 4.0
+    kd: 4.0
+    deadband_mm: 0.05
+    stall_timeout_s: 1.0
+    max_accel_mm_s2: 100.0
+    settle_mm: 0.3
+    max_lead_mm: 2.0
+    jam_speed_mm_s: 0.3
+
+# Per arm: shoulder pitch, shoulder roll, shoulder yaw, upper-arm leadscrew, elbow, forearm
+# leadscrew. Models / ids / directions: PLACEHOLDERS (ids 17-28, see the top of the file).
+motors:
+  left_shoulder_pitch:
+    {bus: left_arm, id: 17, model: RS03, role: revolute, positive_direction: ccw, torque_limit: 60.0, joint: *shoulder}
+  left_shoulder_roll:
+    {bus: left_arm, id: 18, model: RS03, role: revolute, positive_direction: ccw, torque_limit: 60.0, joint: *shoulder}
+  left_shoulder_yaw:
+    {bus: left_arm, id: 19, model: RS02, role: revolute, positive_direction: ccw, torque_limit: 17.0, joint: *shoulder_yaw}
+  left_upperarm_prismatic:
+    {bus: left_arm, id: 20, model: RS00, role: prismatic, positive_direction: ccw, torque_limit: 2.0, prismatic: *arm_leadscrew}
+  left_elbow_pitch:
+    {bus: left_arm, id: 21, model: RS02, role: revolute, positive_direction: ccw, torque_limit: 17.0, joint: *elbow}
+  left_forearm_prismatic:
+    {bus: left_arm, id: 22, model: RS00, role: prismatic, positive_direction: ccw, torque_limit: 2.0, prismatic: *arm_leadscrew}
+  right_shoulder_pitch:
+    {bus: right_arm, id: 23, model: RS03, role: revolute, positive_direction: ccw, torque_limit: 60.0, joint: *shoulder}
+  right_shoulder_roll:
+    {bus: right_arm, id: 24, model: RS03, role: revolute, positive_direction: ccw, torque_limit: 60.0, joint: *shoulder}
+  right_shoulder_yaw:
+    {bus: right_arm, id: 25, model: RS02, role: revolute, positive_direction: ccw, torque_limit: 17.0, joint: *shoulder_yaw}
+  right_upperarm_prismatic:
+    {bus: right_arm, id: 26, model: RS00, role: prismatic, positive_direction: ccw, torque_limit: 2.0, prismatic: *arm_leadscrew}
+  right_elbow_pitch:
+    {bus: right_arm, id: 27, model: RS02, role: revolute, positive_direction: ccw, torque_limit: 17.0, joint: *elbow}
+  right_forearm_prismatic:
+    {bus: right_arm, id: 28, model: RS00, role: prismatic, positive_direction: ccw, torque_limit: 2.0, prismatic: *arm_leadscrew}
+
+# Order of joints in /nova/upper/observations (= the arm policy's order). PLACEHOLDER.
+observation_order:
+  - left_shoulder_pitch
+  - right_shoulder_pitch
+  - left_shoulder_roll
+  - right_shoulder_roll
+  - left_shoulder_yaw
+  - right_shoulder_yaw
+  - left_elbow_pitch
+  - right_elbow_pitch
+  - left_upperarm_prismatic
+  - right_upperarm_prismatic
+  - left_forearm_prismatic
+  - right_forearm_prismatic

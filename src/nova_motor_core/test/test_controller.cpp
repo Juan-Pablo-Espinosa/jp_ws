@@ -860,7 +860,7 @@ TEST(Passthrough, PolicyTargetGoesStraightToThePdLikeTheSim) {
   // although target - position was > 1 rad)
   EXPECT_EQ(r.mode(), RobotMode::Active) << r.ctl->snapshot().last_event;
   EXPECT_LE(highest, hi + 0.05);
-  EXPECT_NEAR(r.joint(J).target, hi, 0.02);
+  EXPECT_NEAR(r.joint(J).target, hi, 0.02) << "pos " << r.joint(J).position << " vel " << r.joint(J).velocity << " ev " << r.ctl->snapshot().last_event;
 }
 
 TEST(Passthrough, BenchConfigsStillClampAndRamp) {
@@ -870,4 +870,187 @@ TEST(Passthrough, BenchConfigsStillClampAndRamp) {
   r.act("right_hip_roll", 3.0);
   r.run(1);
   EXPECT_LT(std::abs(r.joint("right_hip_roll").target), 0.01);  // ramped, starts slowly
+}
+
+namespace {
+// Policy drives a joint hard past its limit; returns how far past the limit the joint went (1.0 if
+// it faulted out of range) and whether the limit brake fired.
+std::pair<double, bool> overrunPastLimit(double brake_decel, const std::string& J = "right_hip_yaw",
+                                         int id = 11, double inertia = 0.6) {
+  Rig r;
+  r.cfg.safety.policy_targets = TargetMode::Passthrough;
+  r.cfg.safety.limit_brake_decel = brake_decel;
+  r.make({}, {});
+  r.right.motor(id).inertia = inertia;
+  r.toStandby();
+  EXPECT_TRUE(r.cmd(Command::Arm).ok);
+  const double hi = limitsOf(*r.ctl, J).max;
+  double highest = -9;
+  bool braked = false;
+  for (int i = 0; i < 200 * 3; ++i) {
+    if (i % 4 == 0) {
+      for (const auto& n : {"right_hip_pitch", "right_hip_roll", "right_hip_yaw", "right_knee_pitch"})
+        r.act(n, n == J ? hi + 3.0 : 0.0);
+    }
+    r.run(1);
+    highest = std::max(highest, r.joint(J).position);
+    for (const auto& e : r.ctl->drainEvents()) braked |= e.find("limit brake") != std::string::npos;
+  }
+  if (r.mode() != RobotMode::Active) highest = std::max(highest, hi + 1.0);  // faulted out of range
+  return {highest - hi, braked};
+}
+}  // namespace
+
+TEST(LimitBrake, FastApproachStopsBeforeTheHardStopInsteadOfCoastingIntoIt) {
+  const auto [without, fired0] = overrunPastLimit(0.0);   // brake off
+  const auto [with, fired1] = overrunPastLimit(30.0);     // default
+  EXPECT_FALSE(fired0);
+  EXPECT_TRUE(fired1);
+  // the measured range keeps a 6 deg (0.105 rad) margin before the real hard stop
+  EXPECT_GT(without, 0.105) << "test is not meaningful: it did not even reach the hard stop without the brake";
+  EXPECT_LT(with, 0.035) << "overran the limit by " << with << " rad with the brake";
+}
+
+TEST(LimitBrake, EveryHipJointLightOrHeavyStopsWithoutRinging) {
+  // light = a bare motor on the bench (the fake's default 0.02 kg*m^2), heavy = with the leg
+  for (const auto& [J, id] : std::vector<std::pair<std::string, int>>{
+           {"right_hip_pitch", 9}, {"right_hip_roll", 10}, {"right_hip_yaw", 11}})
+    for (double inertia : {0.02, 0.6}) {
+      const auto [over, fired] = overrunPastLimit(30.0, J, id, inertia);
+      EXPECT_LT(over, 0.05) << J << " inertia " << inertia;  // hard stop is 0.105 past the limit
+    }
+}
+
+TEST(LimitBrake, NormalMotionAwayFromLimitsIsUntouched) {
+  Rig r;
+  r.cfg.safety.policy_targets = TargetMode::Passthrough;
+  r.make({}, {});
+  r.right.motor(11).inertia = 0.6;
+  r.toStandby();
+  ASSERT_TRUE(r.cmd(Command::Arm).ok);
+  const std::string J = "right_hip_yaw";
+  const auto lim = limitsOf(*r.ctl, J);
+  const double mid = 0.5 * (lim.min + lim.max), amp = 0.2 * (lim.max - lim.min);
+  bool braked = false;
+  double fastest = 0;
+  for (int i = 0; i < 200 * 4; ++i) {
+    if (i % 4 == 0) {
+      r.act(J, mid + amp * std::sin(2 * M_PI * 0.5 * i * 0.005));  // 0.5 Hz, brisk, well inside
+      for (const auto& n : {"right_hip_pitch", "right_hip_roll", "right_knee_pitch"}) r.act(n, 0.0);
+    }
+    r.run(1);
+    fastest = std::max(fastest, std::abs(r.joint(J).velocity));
+    for (const auto& e : r.ctl->drainEvents()) braked |= e.find("limit brake") != std::string::npos;
+  }
+  EXPECT_GT(fastest, 0.8);   // it really moved
+  EXPECT_FALSE(braked);
+  EXPECT_EQ(r.mode(), RobotMode::Active);
+}
+
+TEST(LimitBrake, RejectsNegativeDeceleration) {
+  RobotConfig c = loadRobotConfig(NOVA_EXAMPLE_CONFIG);  // valid as is
+  const std::string p = "/tmp/nova_brake_cfg_test.yaml";
+  {
+    std::ofstream o(p);
+    o << "robot: {rate_hz: 200, motor_native_positive: ccw, state_dir: /tmp, calibration_file: /tmp/c.yaml}\n"
+         "buses: {a: {interface: can0, enabled: true}}\n"
+         "safety: {limit_brake_decel: -1}\n"
+         "motors:\n"
+         "  m1: {bus: a, id: 1, model: RS04, role: revolute, positive_direction: ccw, torque_limit: 50,"
+         " joint: {min: -1, max: 1, default: 0, kp: 1, kd: 1, max_rate: 1, damping_kd: 1}}\n";
+  }
+  EXPECT_THROW(loadRobotConfig(p), std::runtime_error);
+  std::remove(p.c_str());
+  (void)c;
+}
+
+// ---------------------------------------------------------------- one library, many limbs
+TEST(Limbs, UpperBodyExampleConfigLoads) {
+  const RobotConfig c = loadRobotConfig(NOVA_UPPER_EXAMPLE_CONFIG);
+  EXPECT_EQ(c.name, "upper_body");
+  EXPECT_EQ(c.motors.size(), 12u);
+  EXPECT_EQ(c.observation_order.size(), 12u);
+  int prismatic = 0;
+  for (const auto& m : c.motors) prismatic += m.role == MotorRole::Prismatic;
+  EXPECT_EQ(prismatic, 4);           // arm leadscrews use the same prismatic code as the legs
+  EXPECT_TRUE(c.full_strength);      // needs allow_full_strength:=true, like the leg
+}
+
+TEST(Limbs, ArmIdsNeverOverlapTheLegIds) {
+  // safety: an arm config started on the leg's Pi by mistake must not be able to drive a leg motor
+  const RobotConfig legs = loadRobotConfig(NOVA_EXAMPLE_CONFIG);
+  const RobotConfig arms = loadRobotConfig(NOVA_UPPER_EXAMPLE_CONFIG);
+  std::set<int> leg_ids;
+  for (const auto& m : legs.motors) leg_ids.insert(m.id);
+  for (const auto& m : arms.motors) EXPECT_EQ(leg_ids.count(m.id), 0u) << m.name << " id " << int(m.id);
+}
+
+TEST(Limbs, LowerBodyIsTheDefaultName) {
+  EXPECT_EQ(loadRobotConfig(NOVA_EXAMPLE_CONFIG).name, "lower_body");
+}
+
+TEST(Limbs, ArmLeadscrewsMoveLikeTheLegOnes) {
+  // the whole arm config driven by the real controller against simulated motors
+  RobotConfig cfg = loadRobotConfig(NOVA_UPPER_EXAMPLE_CONFIG);
+  cfg.safety.policy_targets = TargetMode::Limited;
+  FakeBus l{"can1"}, r{"can0"};
+  std::map<std::string, PrismaticState> ps;
+  Calibration cal;
+  for (const auto& m : cfg.motors) {
+    FakeBus& b = m.bus == "left_arm" ? l : r;
+    b.add(m.id, m.model, 0.1);
+    if (m.role == MotorRole::Prismatic) ps[m.name] = PrismaticState{0.1, 0.1, true};
+    else cal.zero_offset[m.name] = 0.1;
+  }
+  std::vector<CanTransport*> tr;
+  for (const auto& b : cfg.buses) tr.push_back(b.name == "left_arm" ? static_cast<CanTransport*>(&l) : &r);
+  Controller ctl(cfg, tr, cal, ps);
+  TimePoint t = TimePoint{} + 1000s;
+  auto run = [&](int n) {
+    for (int i = 0; i < n; ++i) {
+      l.step(0.005);
+      r.step(0.005);
+      ctl.tick(t);
+      t += 5ms;
+    }
+  };
+  run(20);
+  auto f = ctl.request(Command::Enable, {});
+  run(1);
+  ASSERT_TRUE(f.get().ok);
+  run(200 * 5);
+  ASSERT_EQ(ctl.snapshot().mode, RobotMode::Standby) << ctl.snapshot().last_event;
+  f = ctl.request(Command::Arm, {});
+  run(1);
+  ASSERT_TRUE(f.get().ok);
+  std::string evs;
+  for (int i = 0; i < 200 * 4; ++i) {
+    if (i % 4 == 0) {   // like a policy: every joint, every step (50 Hz)
+      std::vector<std::string> n;
+      std::vector<double> v;
+      for (const auto& m : cfg.motors) {
+        n.push_back(m.name);
+        v.push_back(m.name == "right_forearm_prismatic" ? 10.0
+                    : m.role == MotorRole::Prismatic ? 0.0 : m.joint.default_pos);
+      }
+      ctl.submitActions(n, v);
+    }
+    run(1);
+    for (const auto& e : ctl.drainEvents()) evs += e + " | ";
+  }
+  double mm = NAN;
+  for (const auto& j : ctl.snapshot().joints)
+    if (j.name == "right_forearm_prismatic") mm = j.position;
+  EXPECT_NEAR(mm, 10.0, 0.5) << evs;
+}
+
+TEST(SimPlant, HardStopHoldsAJointPushedIntoIt) {
+  FakeBus b{"can0"};
+  b.add(1, Model::RS04, 0.0);
+  auto& s = b.motor(1);
+  s.wall_hi = 0.2;
+  s.ext_torque = 30.0;  // something pushes it hard toward +
+  for (int i = 0; i < 2000; ++i) b.step(0.0005);
+  EXPECT_LT(s.x, 0.2 + 30.0 / s.wall_k + 0.01);   // stops at the wall (spring compression)
+  EXPECT_GT(s.wall_hits, 0.0);
 }

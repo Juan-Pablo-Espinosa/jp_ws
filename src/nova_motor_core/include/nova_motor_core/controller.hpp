@@ -214,6 +214,8 @@ class Controller {
     double ss_from = 0.0;
     int track_err_ticks = 0;
     int overspeed_ticks = 0;
+    bool braking = false;           // limit brake active this tick
+    TimePoint last_brake_warn{};
   };
 
   struct AnkleRt {
