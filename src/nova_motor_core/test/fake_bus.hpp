@@ -48,8 +48,24 @@ class FakeBus : public CanTransport {
   explicit FakeBus(std::string name) : name_(std::move(name)) { stats_.open = true; }
   bool send(const CanFrame& f) override;
   bool recv(CanFrame& f) override;
-  void service(std::chrono::steady_clock::time_point now) override { tx_prog_.update(stats_, now); }
+  void service(std::chrono::steady_clock::time_point now) override {
+    tx_prog_.update(stats_, now);
+    stats_.ctrl_state = stats_.tx_stuck_s > 0.0 ? kernel_state : -1;  // like SocketCanTransport
+    stats_.berr_tx = kernel_berr_tx;
+  }
   bool tx_jam = false;  // nothing goes out (driver hung)
+  // What the kernel would report while stuck (CAN_STATE_*: 0 active, 2 passive, 3 bus-off; -1 unknown).
+  int kernel_state = -1;
+  uint16_t kernel_berr_tx = 0;
+  // CAN watchdog: supported = the root service runs; fixes = a reset un-jams the bus.
+  bool reset_supported = true, reset_fixes = true;
+  int resets_requested = 0;
+  bool requestReset() override {
+    if (!reset_supported) return false;
+    ++resets_requested;
+    if (reset_fixes) tx_jam = false;
+    return true;
+  }
   const BusStats& stats() const override { return stats_; }
   const std::string& name() const override { return name_; }
 

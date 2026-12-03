@@ -78,9 +78,9 @@ DESCRIPTION = os.path.join(REPO, 'src', 'nova_ros2_control', 'scripts', 'nova_de
 #     gets `frac` of its cap in the full config - so the levels work for any limb.
 LEVELS = {
     'weak':   dict(torque={'hip_pitch': 12, 'hip_roll': 12, 'hip_yaw': 5, 'knee_pitch': 8}, frac=0.10,
-                   kp=1.0, rate=0.2, lag=0.35, vel=1.5, screw_torque=0.4, screw_speed=5.0, screw_kd=3.0),
+                   kp=1.0, rate=0.2, lag=0.35, vel=1.5, screw_torque=1.2, screw_speed=5.0, screw_kd=3.0),
     'medium': dict(torque={'hip_pitch': 22, 'hip_roll': 15, 'hip_yaw': 7, 'knee_pitch': 22}, frac=0.20,
-                   kp=1.0, rate=0.8, lag=0.40, vel=2.5, screw_torque=1.0, screw_speed=15.0, screw_kd=4.0),
+                   kp=1.0, rate=0.8, lag=0.40, vel=2.5, screw_torque=1.5, screw_speed=15.0, screw_kd=4.0),
     'strong': dict(torque={'hip_pitch': 40, 'hip_roll': 20, 'hip_yaw': 11, 'knee_pitch': 40}, frac=0.33,
                    kp=1.0, rate=1.5, lag=0.45, vel=4.0, screw_torque=2.0, screw_speed=30.0, screw_kd=5.0),
     # 'policy': the FINAL node's behaviour (targets straight to the PD like the sim + soft stop +

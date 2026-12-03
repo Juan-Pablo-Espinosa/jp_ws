@@ -21,8 +21,8 @@ python3 tools/characterize.py --joints prismatic      # leadscrews (drag, breaka
 python3 tools/traj_test.py hip_yaw -40 40 0.6 --profile linear    # crude policy: overshoot?
 python3 tools/traj_test.py knee -5 -80 0.8                         # faster knee
 ```
-Bring back the report paths. Then: brake_decel per joint, weak/medium leadscrew torque (proposal
-weak 1.2 / medium 1.5 N m - waiting for JP's yes).
+Bring back the report paths. Then: brake_decel per joint. Leadscrew torque weak 1.2 / medium 1.5 N m: JP said yes, set
+2026-12-02.
 
 ---
 
@@ -40,8 +40,8 @@ Legend: [JP] needs JP on the robot · [code] code work · [policy] for whoever t
    change > 20 % are not settled. Gives per joint: friction (Fs, b), inertia J, gravity, sensor
    noise, a measured `brake_decel`, and the leadscrews' drag + the torque cap they need.
 4. [code] From 3: set `brake_decel:` per joint in `nova_robot.yaml` (today all use the
-   conservative 30 rad/s^2), and raise the weak level's leadscrew torque in `move.py` LEVELS to
-   what the leadscrews need (weak 0.4 Nm stalled them on 2026-12-01).
+   conservative 30 rad/s^2). (Leadscrew torque: weak 1.2 / medium 1.5 N m since 2026-12-02,
+   0.4 stalled them on 2026-12-01; confirm on the bench.)
 5. [JP] `traj_test.py` on `move_policy.yaml`: e.g. `knee 0 -60 1.0`, `hip_pitch 0 80 1.0`,
    `hip_yaw -40 40 0.6`. This is the final node's behaviour at reduced torque. Compare the lag
    and sag with the sim (same kp/kd).
@@ -84,6 +84,10 @@ Legend: [JP] needs JP on the robot · [code] code work · [policy] for whoever t
 ## Notes and insights (things that are easy to forget; add to this)
 
 Hardware / bench
+- **"CAN TX stuck" usually means nobody ACKs** (motor power off / e-stop), not a dead driver. The
+  kernel sends a state-change error frame only ONCE: a node started after the bus went
+  error-passive never hears it. So the node asks the kernel (netlink) for the state instead.
+  `ip -s -d link show can0` shows it by hand (state, berr-counter, bus-off count since boot).
 - **Bench configs go stale** after ANY change to `nova_robot.yaml`; the tools refuse them. Fix:
   `move.py make-config --leadscrews`. The configs also carry the config hash the tools match.
 - **Leadscrews need torque to break loose**: weak (0.4 N m) stalls them (2026-12-01), ~0.8 N m
@@ -173,6 +177,19 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
 ---
 
 ## Diary
+
+### 2026-12-02 (Claude; JP on the bench)
+- JP approved leadscrew torque weak 1.2 / medium 1.5 N m (move.py LEVELS). Docs: 2 Pis, 2 nodes,
+  4 CAN buses. Task H1 (README hardware setup like robstride-motor-control).
+- JP's launch printed "CAN TX stuck - driver crashed?". can0 was fine afterwards (ERROR-ACTIVE,
+  counters 0; 1 bus-off since boot). The likely cause was no ACK (motors not powered at launch). The hint was
+  wrong because the error-passive frame came before the socket opened.
+- Built the CAN watchdog: kernel state via netlink (`readKernelCanState`, checked against `ip`
+  on the real can0/can1, read-only), `classifyStuck`, `Controller::watchBuses` (cause-specific
+  messages, reset requests with limits), root service `nova-can-watchdog` + tests (7 C++,
+  7 Python with a fake `ip`). Sim smoke passes. NOT installed yet: JP runs the sudo install.
+  Not yet seen on a real hung driver (cannot be provoked safely); the no-ACK path can be checked by
+  starting the node with motor power off.
 
 ### 2026-12-01 night (Claude, JP away ~3 h): handoff-ready
 - traj_test on the real leg (policy level), all PASS: knee -20->-50 in 1.5 s lag 215/45 ms (down/up),

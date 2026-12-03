@@ -513,6 +513,116 @@ TEST(Controller, StuckCanTxIsReportedWithTheFix) {
   EXPECT_TRUE(again);
 }
 
+// ---- CAN watchdog (bench 2026-12-02: "CAN TX stuck ... driver crashed?" when the real cause was
+// an error-passive bus from an earlier run that a newly opened socket never heard about) ----
+namespace {
+int countEvents(Rig& r, const std::string& needle, std::vector<std::string>* all = nullptr) {
+  int n = 0;
+  for (const auto& e : r.ctl->drainEvents()) {
+    if (all) all->push_back(e);
+    n += e.find(needle) != std::string::npos;
+  }
+  return n;
+}
+}  // namespace
+
+TEST(CanWatchdog, ClassifiesWhyABusIsStuck) {
+  BusStats s;
+  s.open = true;
+  EXPECT_EQ(classifyStuck(s), StuckCause::None);
+  s.tx_stuck_s = 2.0;
+  EXPECT_EQ(classifyStuck(s), StuckCause::Unknown);  // kernel state not read
+  s.ctrl_state = 2;                                   // error-passive
+  EXPECT_EQ(classifyStuck(s), StuckCause::NoAck);
+  s.ctrl_state = 1;                                   // warning
+  EXPECT_EQ(classifyStuck(s), StuckCause::NoAck);
+  s.ctrl_state = 3;
+  EXPECT_EQ(classifyStuck(s), StuckCause::BusOff);
+  s.ctrl_state = 0;                                   // active, no errors, nothing goes out
+  EXPECT_EQ(classifyStuck(s), StuckCause::DriverHung);
+  s.berr_tx = 120;
+  EXPECT_EQ(classifyStuck(s), StuckCause::NoAck);
+  s.ctrl_state = 4;
+  EXPECT_EQ(classifyStuck(s), StuckCause::NotOpen);
+  s.ctrl_state = 0;
+  s.berr_tx = 0;
+  s.bus_off = true;  // a stale error frame must not beat the kernel's current state
+  EXPECT_EQ(classifyStuck(s), StuckCause::DriverHung);
+  s.ctrl_state = -1;
+  EXPECT_EQ(classifyStuck(s), StuckCause::BusOff);
+  s.open = false;
+  EXPECT_EQ(classifyStuck(s), StuckCause::NotOpen);
+}
+
+TEST(CanWatchdog, KernelStateReaderRejectsNonCanInterfaces) {
+  int st = -1;
+  uint16_t tx = 0, rx = 0;
+  EXPECT_FALSE(readKernelCanState("lo", st, tx, rx));  // exists, but has no CAN state
+  EXPECT_FALSE(readKernelCanState("nova_no_such_if", st, tx, rx));
+}
+
+TEST(CanWatchdog, FailedSendsOfAnyKindCountAsStuck) {
+  // a reset gives ENETDOWN (tx_errors), not a full queue: must not look like "sending again"
+  BusStats s;
+  TxProgress p;
+  const auto t0 = std::chrono::steady_clock::now();
+  p.update(s, t0);
+  for (int i = 1; i <= 10; ++i) {
+    ++(i % 2 ? s.tx_dropped : s.tx_errors);
+    p.update(s, t0 + std::chrono::milliseconds(100 * i));
+  }
+  EXPECT_NEAR(s.tx_stuck_s, 1.0, 1e-6);
+}
+
+TEST(CanWatchdog, NoAckSaysPowerAndResetsOnlyOnce) {
+  Rig r;
+  r.run(20);
+  r.right.tx_jam = true;
+  r.right.kernel_state = 2;
+  r.right.kernel_berr_tx = 128;
+  r.runS(1.5);
+  std::vector<std::string> ev;
+  EXPECT_EQ(countEvents(r, "no motor acknowledges", &ev), 1);
+  r.runS(60.0);
+  EXPECT_EQ(r.right.resets_requested, 1);  // one flush of stale frames, no reset loop
+  EXPECT_EQ(countEvents(r, "ERROR"), 0);
+}
+
+TEST(CanWatchdog, HungDriverIsResetAndTheBusComesBack) {
+  Rig r;
+  r.run(20);
+  r.right.tx_jam = true;
+  r.right.kernel_state = 0;
+  r.runS(1.5);
+  EXPECT_EQ(countEvents(r, "driver hung"), 1);
+  EXPECT_EQ(r.right.resets_requested, 0);  // gives the kernel 2 s first
+  r.runS(1.5);
+  EXPECT_EQ(r.right.resets_requested, 1);
+  r.runS(1.0);
+  EXPECT_EQ(countEvents(r, "sending again (after 1 watchdog reset(s))"), 1);
+}
+
+TEST(CanWatchdog, GivesUpAfterThreeResetsAndSaysReboot) {
+  Rig r;
+  r.run(20);
+  r.right.tx_jam = true;
+  r.right.kernel_state = 0;
+  r.right.reset_fixes = false;
+  r.runS(90.0);
+  EXPECT_EQ(r.right.resets_requested, 3);
+  EXPECT_EQ(countEvents(r, "still stuck after 3 watchdog resets - reboot the Pi"), 1);
+}
+
+TEST(CanWatchdog, MissingServiceIsReportedOnceNotSpammed) {
+  Rig r;
+  r.run(20);
+  r.right.tx_jam = true;
+  r.right.kernel_state = 0;
+  r.right.reset_supported = false;
+  r.runS(60.0);
+  EXPECT_EQ(countEvents(r, "watchdog service not running"), 1);
+}
+
 TEST(Controller, AnotherProgramOnTheBusIsDetected) {
   Rig r;
   r.toStandby();

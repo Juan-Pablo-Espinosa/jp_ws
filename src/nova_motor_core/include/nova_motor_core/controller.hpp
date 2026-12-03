@@ -303,7 +303,17 @@ class Controller {
   RobotConfig cfg_;             // joint limits in here follow measured_ranges_deg + calibration
   RobotConfig base_cfg_;        // exactly as loaded from the file
   std::vector<CanTransport*> buses_;
-  std::vector<bool> bus_stuck_reported_;
+  // CAN watchdog, one per bus: report a stuck bus once (and when the cause becomes clear), ask
+  // the root nova-can-watchdog to re-initialise a hung interface, give up after a few tries.
+  struct BusWatch {
+    bool reported = false;
+    StuckCause cause = StuckCause::None;
+    int resets = 0;
+    TimePoint last_reset{};
+    bool told_no_service = false, gave_up = false;
+  };
+  std::vector<BusWatch> bus_watch_;
+  void watchBuses(TimePoint now);
   Calibration cal_;
   double dt_;
 

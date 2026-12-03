@@ -17,9 +17,14 @@ first pull request. Details of every number: `README.md`; history and open items
   IMU x2 + foot contacts (planned)       arm policy (planned)
   leg policy .onnx (planned)  ◀──────────  arm joint state + targets, timestamped,
   PiCAN FD Duo: can0 right, can1 left     over wired Ethernet (planned, ~1-2 ms)
+                                         its OWN PiCAN FD Duo: can0 right arm, can1 left arm
           │ CAN FD (RobStride MIT mode)          │
         16 leg motors (ids 1-16)              arm motors (ids 17+)
 ```
+
+**2 Pis, 2 nodes, 4 CAN buses.** Each Pi names its own buses can0/can1; they are physically
+different wires. The arm ids still start at 17 so a config loaded on the wrong Pi can never
+command a leg motor (and logs / tools never mix them up).
 
 * **One library, many limbs.** The same packages run on both Pis. What a Pi drives is ONLY its
   config file (`nova_robot.yaml` = lower body; `upper_body.example.yaml` shows the arms) plus its
@@ -87,7 +92,8 @@ Topics and services are relative to the instance namespace `<ns>` (`/nova` lower
    the sim. Leadscrew travel 0-85 mm on the legs: **never raise 85**.
 5. **Full strength needs `allow_full_strength:=true`.** Bench configs are torque-limited copies.
 6. **Watchdogs at every layer:** action 100 ms -> DAMP; motor CAN timeout 200 ms -> motor limp;
-   lost feedback 50 ms -> fault.
+   lost feedback 50 ms -> fault; CAN TX stuck -> cause from the kernel + reset by the root
+   `nova-can-watchdog` (never motion by itself).
 7. **Arm CAN ids never overlap leg ids** (test `Limbs.ArmIdsNeverOverlapTheLegIds`).
 8. **Bench tools refuse configs that would make them unsafe** (full strength, stale configs,
    step targets on the passthrough `policy` level).

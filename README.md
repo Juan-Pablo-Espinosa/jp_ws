@@ -71,7 +71,7 @@ Joint directions follow the sim/URDF (seen from the robot):
 - Powered moves of hip pitch, roll, yaw and the knee with `tools/move.py` at the weak, medium and strong levels: they follow commands and respect limits.
 - **Leadscrews (12, 14) working:** zeroed fully retracted, direction fixed (`ccw`), they keep their position across a power cut, and the 3-turn power-off test passed (23.92 / 23.95 mm). Lower leadscrew trimmed -0.5 mm (`tools/leadscrew_trim.py`). `move.py` `all 0` includes them, `grow <mm> <pct>` moves both smoothly with no overshoot.
 - **Soft start from anywhere:** a joint that is off its limits at boot (seen: hip yaw at 57.5 deg) comes back slowly (<= 0.1 rad/s) to the default pose.
-- **CAN watchdog:** `nova-can.service` brings CAN up at boot (restart-ms 100); the node detects a stuck TX (the mcp251xfd driver crash after an e-stop -> only a reboot fixes it).
+- **CAN watchdog:** `nova-can.service` brings CAN up at boot (restart-ms 100); the node detects a stuck TX, says WHY (no ACK = motor power / bus-off / hung driver, from the kernel's CAN state) and asks the root `nova-can-watchdog.service` to re-initialise a hung interface (up to 3 times, then "reboot the Pi").
 - **IsaacLab spec applied** to `nova_robot.yaml`: sim gains, torque caps 120/60/36/17 Nm, default pose, policy targets `passthrough` (like the sim). Leadscrew zero = sim zero, but capped to the hardware (85 mm, never raise it).
 - **Limits come from the hardware, not the sim:** the measured range always wins over config min/max.
 - **Full-strength lock:** `nova_robot.yaml` refuses `enable` unless launched with `allow_full_strength:=true`; bench configs are capped.
@@ -154,7 +154,7 @@ edit the `LEVELS` table at the top of `move.py`):
 `bench_check.py` refuse it: their typed / step targets would reach the PD as steps.
 
 With `--leadscrews` the two right leadscrews are powered too (motor torque cap / top speed:
-weak 0.4 Nm / 5 mm/s, medium 1.0 / 15, strong 2.0 / 30; always 2 mm/s within 3 mm of either end,
+weak 1.2 Nm / 5 mm/s, medium 1.5 / 15, strong 2.0 / 30; always 2 mm/s within 3 mm of either end,
 travel 0..85 mm). With an 8 mm lead, 1 Nm is up to ~785 N of push, so start weak. A
 leadscrew that is slower than asked keeps going (warning `overloaded`); one that does not move at all
 for 1 s holds where it is and stops pushing (warning `jammed`) - the robot keeps running. An UNHOMED leadscrew
@@ -318,11 +318,23 @@ Set `enabled: false` on a bus (or a single motor) to run without it.
   a viscous brake, so the leg sinks slowly instead of dropping or snapping.
 * **Auto-revive**: in DAMP, motors that *faulted* (not lost) are cleared and re-enabled **into
   damping** (up to 5 tries, every 2 s). Going back to stiff control always needs an operator.
-* **Stuck CAN bus**: if the node keeps trying to send and nothing goes out for 1 s, it logs
-  `WARNING: CAN TX stuck`, shows it in `/diagnostics` and as the reason `enable` is refused, and
-  says what to do. After an e-stop on 2026-11-23 the `mcp251xfd` kernel driver crashed
-  (`dmesg`: `BUG! echo_skb ... is occupied`); then even `sudo ip link set can0 down` hangs and only
-  a reboot of the Pi helps. Motors are safe meanwhile: their own CAN watchdog makes them go limp.
+* **Stuck CAN bus (CAN watchdog)**: if the node keeps trying to send and nothing goes out for 1 s,
+  it reads the CAN controller state from the kernel (what `ip -d link show` prints, no root) and
+  logs `WARNING: CAN TX stuck (<cause>)` with what to do; also in `/diagnostics` and as the reason
+  `enable` is refused. Causes:
+  - **no ACK** (error-passive): no motor acknowledges - motor power off, e-stop, connector. It
+    recovers by itself when the motors get power. One reset after 10 s flushes the stale frames
+    still queued from before.
+  - **bus-off**: the kernel restarts it (restart-ms 100); reset after 3 s if it does not.
+  - **driver hung** (controller reports no errors, nothing goes out; `mcp251xfd` after an e-stop on
+    2026-11-23, `dmesg`: `BUG! echo_skb ... is occupied`): reset after 2 s, again every 20 s, at
+    most 3 times, then `ERROR: ... reboot the Pi`.
+  Resets are done by **`nova-can-watchdog.service`** (root; installed by `src/nova_control/systemd/install_services.sh` as a root-owned copy in `/usr/local/sbin`): the node
+  drops `/run/nova-can/request-canX`, the service runs the same steps as `nova-can.service` and
+  writes `/run/nova-can/status-canX` (shown in the node's warning). If `ip link set down` hangs
+  it says `REBOOT NEEDED` and leaves the interface alone; it never reboots by itself. Without the
+  service the node says so once. A reset never causes motion: the motors are already limp (their
+  own CAN timeout) and the controller faults to DAMP, which only an operator leaves.
 * **Power cut / hardware e-stop**: when every motor stops answering, the node goes to DISABLED and
   does nothing until someone calls `enable` again, even after power returns.
 * **Boot**: motors stay disabled. Joints must be calibrated and inside their range before

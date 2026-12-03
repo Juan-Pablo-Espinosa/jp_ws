@@ -81,6 +81,12 @@ Difficulty: ● small · ●● medium · ●●● large. Area colours as in CO
 - **J5 ●●● Training side**: actuator model with the measured friction (incl. the knee's
   stiction), noise, latency randomization, arm state as an input of the leg policy.
 
+## H. Handoff polish (before inviting contributors)
+- **H1 ●● README "ready-to-go setup"** like `Juan-Pablo-Espinosa/robstride-motor-control`: the
+  hardware (2 Pis, 2 PiCAN FD Duo, 4 CAN buses, wiring + termination, power, e-stop), photos /
+  diagram, step-by-step from a blank Pi to `move.py`, then the library overview. *Done when* a new
+  person sets up a Pi from it alone.
+
 ## Later (anyone, after the above)
 - ros2_control front-end tested on the robot (needed when the arms use MoveIt).
 - Fault-injection soak test in the simulator (motor dropouts, bus errors, policy stops) for hours.

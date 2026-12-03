@@ -1,0 +1,19 @@
+[Unit]
+Description=NOVA CAN watchdog (re-initialises a hung CAN interface when nova_control asks)
+After=nova-can.service
+Requires=nova-can.service
+
+[Service]
+Type=simple
+# root only for `ip link`; the request directory belongs to the robot user's group
+User=root
+Group=__USER__
+RuntimeDirectory=nova-can
+RuntimeDirectoryMode=0770
+# a root-owned copy (installed by install_services.sh), not the editable one in the workspace
+ExecStart=/usr/bin/python3 /usr/local/sbin/nova-can-watchdog can0 can1
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

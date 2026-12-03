@@ -373,23 +373,77 @@ void Controller::event(const std::string& e) {
 }
 
 // =====================================================================================
+// CAN watchdog
+// =====================================================================================
+namespace {
+// When a reset is worth asking for (seconds stuck) and how often. NoAck: the motors are unpowered;
+// a reset cannot fix that, but ONE reset flushes the stale frames waiting in the TX queue (they
+// would go out the moment the motors get power) and covers a driver that hung while passive.
+constexpr double kResetAfterHungS = 2.0, kResetAfterBusOffS = 3.0, kResetAfterNoAckS = 10.0;
+constexpr double kResetIntervalS = 20.0;
+constexpr int kMaxResets = 3;
+}  // namespace
+
+void Controller::watchBuses(TimePoint now) {
+  if (bus_watch_.size() < buses_.size()) bus_watch_.resize(buses_.size());
+  for (size_t b = 0; b < buses_.size(); ++b) {
+    if (!buses_[b] || !cfg_.buses[b].enabled) continue;
+    auto& w = bus_watch_[b];
+    const auto& st = buses_[b]->stats();
+    const std::string& name = buses_[b]->name();
+    if (st.tx_stuck_s == 0.0) {
+      if (w.reported)
+        event("CAN " + name + " is sending again" +
+              (w.resets ? " (after " + std::to_string(w.resets) + " watchdog reset(s))" : std::string()));
+      const TimePoint last = w.last_reset;  // keep: a bus that hangs again right away must not
+      w = BusWatch{};                       // be reset in a tight loop
+      w.last_reset = last;
+      continue;
+    }
+    if (st.tx_stuck_s <= 1.0) continue;
+    const StuckCause cause = classifyStuck(st);
+    if (!w.reported || cause != w.cause) {
+      event("WARNING: CAN TX stuck (" + std::string(stuckCauseName(cause)) + ") - " + busStuckHint(name, st));
+      w.reported = true;
+      w.cause = cause;
+    }
+    if (w.gave_up) continue;
+    double after = kResetAfterNoAckS;
+    int max_resets = 1;
+    if (cause == StuckCause::DriverHung) after = kResetAfterHungS, max_resets = kMaxResets;
+    else if (cause == StuckCause::BusOff) after = kResetAfterBusOffS, max_resets = kMaxResets;
+    else if (cause == StuckCause::None || cause == StuckCause::NotOpen) continue;  // reopen handles it
+    const bool waited = w.last_reset == TimePoint{} ||
+                        now - w.last_reset >= std::chrono::duration<double>(kResetIntervalS);
+    if (st.tx_stuck_s < after || w.resets >= max_resets) {
+      if (w.resets >= kMaxResets && waited) {
+        w.gave_up = true;
+        event("ERROR: CAN " + name + " still stuck after " + std::to_string(w.resets) +
+              " watchdog resets - reboot the Pi (motors are limp: their CAN timeout)");
+      }
+      continue;
+    }
+    if (!waited) continue;  // also rate-limits retries when the service is missing
+    w.last_reset = now;
+    if (buses_[b]->requestReset()) {
+      ++w.resets;
+      event("CAN watchdog: re-initialising " + name + " (" + stuckCauseName(cause) + ", attempt " +
+            std::to_string(w.resets) + ")");
+    } else if (!w.told_no_service) {
+      w.told_no_service = true;
+      event("WARNING: CAN watchdog service not running, cannot reset " + name +
+            " - install it: sudo src/nova_control/systemd/install_services.sh (until then: reboot)");
+    }
+  }
+}
+
+// =====================================================================================
 // tick
 // =====================================================================================
 void Controller::tick(TimePoint now) {
   ++tick_;
   drain(now);
-  for (size_t b = 0; b < buses_.size(); ++b) {  // report a stuck bus once per episode
-    if (!buses_[b] || !cfg_.buses[b].enabled) continue;
-    if (bus_stuck_reported_.size() < buses_.size()) bus_stuck_reported_.assign(buses_.size(), false);
-    const auto& st = buses_[b]->stats();
-    if (st.tx_stuck_s > 1.0 && !bus_stuck_reported_[b]) {
-      bus_stuck_reported_[b] = true;
-      event("WARNING: CAN TX stuck - " + busStuckHint(buses_[b]->name(), st));
-    } else if (st.tx_stuck_s == 0.0 && bus_stuck_reported_[b]) {
-      bus_stuck_reported_[b] = false;
-      event("CAN " + buses_[b]->name() + " is sending again");
-    }
-  }
+  watchBuses(now);
   updateLinks(now);
   processRequests(now);
   resolveFrames();
