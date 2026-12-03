@@ -18,6 +18,9 @@ linear = constant speed with abrupt start/stop (a crude policy: watch the torque
 Safety: endpoints are kept 2 deg inside the limits; refused if the profile's peak speed is above
 70 % of the over-speed fault; a joint above 95 % torque for 0.3 s, any FAULT or limit-brake
 event stops the test and holds. It first goes SLOWLY to A, then waits for Enter.
+Limit brake test (knee only): --past-limit lets the END lie up to 45 deg BEYOND the limit, e.g.
+    python3 ~/jp_ws/tools/traj_test.py knee -40 40 0.6 --profile linear --past-limit
+the knee must stop at its limit (0.5 deg): PASS = never more than 1.5 deg past it.
 Report + data: ~/jp_ws/state/readings/traj_<time>/. Leg supported, e-stop in hand.
 """
 import argparse
@@ -35,6 +38,24 @@ from characterize import trapezoid  # noqa: E402
 
 mv = nova_link.mv
 INSIDE = math.radians(2.0)
+# --past-limit: the LIMIT BRAKE test. The end target is beyond the joint limit; the node must stop
+# the joint AT the limit (soft stop + limit brake). Only for the knee: it straightens onto its
+# limit (0.5 deg) with no hard stop right behind it (JP 2026-12-02). PASS = never more than
+# PAST_OK beyond the limit (the hard stops of the other joints are 6 deg past their limits).
+PAST_LIMIT_JOINTS = ('knee',)
+PAST_MAX = math.radians(45.0)
+PAST_OK = math.radians(1.5)
+
+
+def past_limit_verdict(q, lim, side, events):
+    """q: measured positions (rad) during + after the move, lim: the limit the target crossed,
+    side +1 (upper) / -1 (lower). -> (furthest past the limit in rad, problems)"""
+    past = max(0.0, max(side * (x - lim) for x in q)) if len(q) else float('nan')
+    probs = []
+    if not past <= PAST_OK:
+        probs.append('went %.2f deg past the limit (allowed %.1f)' % (math.degrees(past), math.degrees(PAST_OK)))
+    probs += ['event: ' + e for e in events if 'FAULT' in e]
+    return past, probs
 
 
 def profile(kind, q0, q1, T):
@@ -131,6 +152,9 @@ def main():
     ap.add_argument('--hold', type=float, default=1.5, help='s measured after the end')
     ap.add_argument('--repeat', type=int, default=1)
     ap.add_argument('--no-back', action='store_true', help='do not run the same move back to the start')
+    ap.add_argument('--past-limit', action='store_true',
+                    help='LIMIT BRAKE TEST (knee only, policy level): the end may be up to 45 deg BEYOND the '
+                         'limit; PASS = the joint stops within 1.5 deg of the limit')
     a = ap.parse_args()
     if not 0.2 <= a.seconds <= 10 or not 1 <= a.repeat <= 10:
         sys.exit('seconds must be 0.2..10, repeat 1..10')
@@ -152,10 +176,30 @@ def run(a, L):
     lo, hi, rate = L.limits[n]
     q0 = min(max(math.radians(a.start), lo + INSIDE), hi - INSIDE)
     q1 = min(max(math.radians(a.end), lo + INSIDE), hi - INSIDE)
+    side = 0
+    if a.past_limit:
+        if not any(k in n for k in PAST_LIMIT_JOINTS):
+            sys.exit('--past-limit is only allowed for %s (a joint with no hard stop right behind its limit)'
+                     % ', '.join(PAST_LIMIT_JOINTS))
+        if not mv.is_passthrough(L.config):
+            sys.exit('--past-limit tests the final node (soft stop + limit brake): launch state/move_policy.yaml')
+        e = math.radians(a.end)
+        side = 1 if e > hi else -1 if e < lo else 0
+        if side == 0:
+            sys.exit('--past-limit: the end (%.1f deg) is not beyond a limit [%.1f, %.1f]'
+                     % (a.end, math.degrees(lo), math.degrees(hi)))
+        lim = hi if side > 0 else lo
+        if abs(e - lim) > PAST_MAX:
+            sys.exit('--past-limit: at most %.0f deg beyond the limit' % math.degrees(PAST_MAX))
+        q1 = e
+        a.no_back = True   # it ends AT the limit; the run ends there (then soft, then off)
+        print('LIMIT BRAKE TEST: target %.1f deg is %.1f deg beyond the %s limit %.1f deg; the joint must stop '
+              'within %.1f deg of it' % (a.end, math.degrees(abs(e - lim)), 'upper' if side > 0 else 'lower',
+                                         math.degrees(lim), math.degrees(PAST_OK)))
     if abs(q1 - q0) < math.radians(1):
         sys.exit('start and end are the same after keeping 2 deg inside the limits [%.1f, %.1f] deg'
                  % (math.degrees(lo), math.degrees(hi)))
-    for want, got in ((a.start, q0), (a.end, q1)):
+    for want, got in ((a.start, q0), (a.end, q1)):  # (the past-limit end is kept as asked)
         if abs(math.radians(want) - got) > 1e-6:
             print('%.1f deg is outside [%.1f, %.1f] (2 deg inside the limits): using %.1f'
                   % (want, math.degrees(lo) + 2, math.degrees(hi) - 2, math.degrees(got)))
@@ -225,7 +269,7 @@ def run(a, L):
                 if mode != 'ACTIVE':
                     why = 'node left ACTIVE: ' + L.snap()[2]
                     break
-                bad = [e for e in L.events() if 'FAULT' in e or 'limit brake' in e]
+                bad = [e for e in L.events() if 'FAULT' in e or ('limit brake' in e and not side)]
                 if bad:
                     why = bad[0]
                     L.set({n: j[n][0]})           # hold where it is
@@ -253,9 +297,18 @@ def run(a, L):
             if m is None:
                 print('  no data')
                 break
-            probs = verdict(m, events, passthrough, kp, kd)
+            if side:
+                past, probs = past_limit_verdict([r[1] for r in rows if r[0] >= 0], lim, side, events)
+                braked = [e for e in events if 'limit brake' in e]
+                m['past_limit'] = past
+                print('  limit brake test: peak speed %.0f deg/s, furthest %.2f deg past the limit, %s  %s'
+                      % (math.degrees(m['peak_v']), math.degrees(past),
+                         'brake fired (%d warning(s))' % len(braked) if braked else 'no brake warning',
+                         'PASS' if not probs else 'FAIL: ' + '; '.join(probs)))
+            else:
+                probs = verdict(m, events, passthrough, kp, kd)
+                print('  ' + line(m, probs))
             results.append((label, m, probs))
-            print('  ' + line(m, probs))
             if why:
                 break
     except (KeyboardInterrupt, EOFError):
@@ -270,6 +323,9 @@ def run(a, L):
                            1000 * kd / kp if kp else float('nan')))
                 for label, m, probs in results:
                     f.write('%-6s %s\n' % (label, line(m, probs)))
+                    if 'past_limit' in m:
+                        f.write('       LIMIT BRAKE TEST: furthest %.2f deg past the limit (allowed %.1f)\n'
+                                % (math.degrees(m['past_limit']), math.degrees(PAST_OK)))
                 fails = [r for r in results if r[2]]
                 f.write('\n%s: %d of %d moves passed\n' % ('ALL PASS' if not fails else 'FAILURES', len(results) - len(fails), len(results)))
             print('\nReport: %s/report.txt' % outdir)

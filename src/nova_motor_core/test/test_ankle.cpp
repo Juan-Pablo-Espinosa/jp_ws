@@ -39,7 +39,7 @@ TEST(Ankle, LinkageClosesAtNeutral) {
 
 TEST(Ankle, LinkageRoundTripOverReachableRange) {
   // NOTE: with crank 29.2 mm / follower 63.2 mm the mechanism can only swing ~0.96 rad of
-  // pitch in total, so the sim's +-0.87 rad is NOT reachable (see README "ankle range").
+  // pitch in total, so the sim's +-0.87 rad is NOT reachable (see docs/REFERENCE.md "Ankle range").
   AnkleKinematics k(baseConfig(true));
   int checked = 0;
   for (double p = -0.8; p <= 0.8; p += 0.05)

@@ -1,7 +1,7 @@
 # NOVA command reference
 
 Every command, what it does, and how to combine them. For the WHY behind the safety behaviour see
-`README.md`; for hardware procedures `docs/BENCH_TESTS.md`.
+`docs/MANUAL.md` (and every detail in `docs/REFERENCE.md`); for hardware procedures `docs/BENCH_TESTS.md`.
 
 **Golden rules:** one program per CAN bus · weak level first · limb supported, e-stop in hand ·
 the simulator ALWAYS in its own ROS domain (77) · never full strength on the bench.
@@ -162,10 +162,16 @@ python3 tools/traj_test.py knee -5 -60 1.0                       # joint start e
 python3 tools/traj_test.py hip_pitch -5 80 1.0 --no-back
 python3 tools/traj_test.py hip_yaw -40 40 0.6 --profile linear   # crude policy: torque spike?
 python3 tools/traj_test.py knee -5 -60 1.0 --repeat 3 --hold 2
+python3 tools/traj_test.py knee -40 40 0.6 --profile linear --past-limit   # limit-brake test
 ```
 On `move_policy.yaml` = the final node's behaviour at reduced torque. Reports lag, tracking
 error, overshoot, peak speed/accel, torque, limit-brake events. Goes SLOWLY to the start first and
 waits for Enter.
+
+`--past-limit`: the target goes BEYOND the joint limit on purpose (knee only: it straightens
+onto +0.5° with no hard stop right behind). Limit-brake events are expected and do not abort.
+PASS = the joint stopped no more than 1.5° past its limit. Policy level, e-stop in hand; start
+at 0.6 s, then 0.4 s. Background: MANUAL §10.
 
 ### `slow_test.py`: find a range carefully (hold-to-run)
 ```bash
@@ -181,6 +187,8 @@ Hold SPACE to move, release = stop. Stops by itself on contact. For measuring ra
 | `python3 tools/read_leg.py` | live table of motor positions (raw deg), state, temp. `m` = note, `z` = reset min/max, `q` = quit. `--once`, `--leg right\|left\|both`, `--pure-read`. **Node must be stopped** (one program per bus) |
 | `python3 tools/check_bus.py` | which ids answer on which bus, how reliably; asks you to cycle power. `--skip-power`, `--bus can0`, `--expect right` |
 | `ros2 run nova_control novactl status` | node's view (node running) |
+| `ros2 run nova_control nova_health --print` | **robot health** (heartbeat): every control node, motors, sensors, Pi temperature, under-voltage, disk, CAN watchdog. Publishes `/nova/health` (2 Hz) + `/diagnostics`. Never commands anything. Both bodies: `--ros-args -p instances:="['/nova','/nova/upper']"`; with the IMU node: `-p expect_sensors:=true`. MANUAL §12 |
+| `ros2 topic echo /nova/health` | the one-line robot verdict (OK / WARN / ERROR + worst problems) |
 
 ## 8. Calibration and zeros
 
@@ -190,7 +198,7 @@ Hold SPACE to move, release = stop. Stops by itself on contact. For measuring ra
 | `novactl prismatic-zero right_upperleg_prismatic` | current position = 0 mm | leadscrew fully retracted (as defined) |
 | `python3 tools/leadscrew_trim.py right_lowerleg_prismatic -0.5` | shift a leadscrew's 0 by a few mm | **node stopped**; max 3 mm per call |
 
-Never re-zero a motor in motor_studio: zeros live in software. Changing a joint range: README
+Never re-zero a motor in motor_studio: zeros live in software. Changing a joint range: docs/REFERENCE.md
 "Changing a joint range" (edit `measured_ranges_deg`, then `move.py make-config`).
 
 ## 9. Simulator (no hardware)

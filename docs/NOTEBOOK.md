@@ -5,24 +5,23 @@ adds an entry at the end of a session and keeps **What is left** true. Rules: `C
 
 ---
 
-## Next bench session (JP) - the leg is ours again since 2026-12-01 evening
+## Next bench session (JP) - 2026-12-03
 
-Code changed after the last bench run (node topics now namespace-relative - same names for the
-lower body; characterize analysis; limit-brake warning). So first a short sanity run:
+**First: the Pi's power.** It logged 111 under-voltage events since Dec 1 and was still logging
+them on the night of Dec 2. Use the official 27 W (5 V / 5 A) supply, or a 5 V / 5 A DC-DC with
+short, thick wires, separate from the motor supply. `nova_health` shows it live.
 
 ```bash
-cd ~/jp_ws && scripts/check_all.sh            # must say ALL CHECKS PASSED (no hardware)
-source install/setup.bash
-ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/move_strong.yaml
-python3 tools/move.py              # show, knee -20, hip_yaw 30, grow 20 50, all 0, off  (sanity)
-python3 tools/characterize.py --joints hip_pitch      # then hip_roll, hip_yaw; knee again (2nd run)
-python3 tools/characterize.py --joints prismatic      # leadscrews (drag, breakaway, torque needed)
-# restart the node with state/move_policy.yaml:
-python3 tools/traj_test.py hip_yaw -40 40 0.6 --profile linear    # crude policy: overshoot?
-python3 tools/traj_test.py knee -5 -80 0.8                         # faster knee
+cd ~/jp_ws && scripts/check_all.sh && source install/setup.bash
+python3 tools/move.py make-config --leadscrews
+ros2 run nova_control nova_health --print                   # terminal A: health (watch for under-voltage)
+ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/move_policy.yaml
+# the limit-brake test with a target BEYOND the limit (knee only, e-stop in hand, leg free):
+python3 tools/traj_test.py knee -40 40 0.6 --profile linear --past-limit   # PASS = <= 1.5 deg past +0.5
+python3 tools/traj_test.py knee -40 40 0.4 --profile linear --past-limit   # only if 0.6 passed
+dmesg | grep -iE "mcp251|echo_skb|tefif"                    # the kernel CAN bug: note any new lines
 ```
-Bring back the report paths. Then: brake_decel per joint. Leadscrew torque weak 1.2 / medium 1.5 N m: JP said yes, set
-2026-12-02.
+Simulator result for comparison: 0.14° past at 0.6 s, 0.29° past at 0.4 s (brake fired).
 
 ---
 
@@ -39,8 +38,8 @@ Legend: [JP] needs JP on the robot · [code] code work · [policy] for whoever t
 3. [JP] `characterize.py` on `move_strong.yaml`, leg hanging free. Run it **twice**: numbers that
    change > 20 % are not settled. Gives per joint: friction (Fs, b), inertia J, gravity, sensor
    noise, a measured `brake_decel`, and the leadscrews' drag + the torque cap they need.
-4. [code] From 3: set `brake_decel:` per joint in `nova_robot.yaml` (today all use the
-   conservative 30 rad/s^2). (Leadscrew torque: weak 1.2 / medium 1.5 N m since 2026-12-02,
+4. ✓ (2026-12-02) `brake_decel` / `inertia` / `gravity` per joint; the brake follows the running
+   torque cap. Left: the knee `--past-limit` test on the robot. (Leadscrew torque: weak 1.2 / medium 1.5 N m since 2026-12-02,
    0.4 stalled them on 2026-12-01; confirm on the bench.)
 5. [JP] `traj_test.py` on `move_policy.yaml`: e.g. `knee 0 -60 1.0`, `hip_pitch 0 80 1.0`,
    `hip_yaw -40 40 0.6`. This is the final node's behaviour at reduced torque. Compare the lag
@@ -63,7 +62,7 @@ Legend: [JP] needs JP on the robot · [code] code work · [policy] for whoever t
 12. [policy][code] **Policy link**: the Jetson copies the observation stamp into the action;
     measure `obs_to_action_latency`; confirm the observation has everything the policy uses
     (IMU from the sensors node).
-13. [code] **Fall detection**, a **fault-injection soak test** (motor dropout, policy stop,
+13. [code] **Fall detection** (TASKS R2), a **fault-injection soak test** (motor dropout, policy stop,
     bus errors), first policy runs in a harness.
 14. [hw][code] **Leadscrew limit switches** (one NC switch per limb at the retracted end).
 15. [JP] Verify everything marked VERIFY in `nova_robot.yaml` (temperatures, ankle signs ...).
@@ -71,7 +70,7 @@ Legend: [JP] needs JP on the robot · [code] code work · [policy] for whoever t
 ### C. "Industrial grade" gaps (what a product would still need)
 16. [code] Persistent logging of every session (events + 200 Hz data ring) with rotation, not
     only the black box on faults.
-17. [code] A health monitor over time: temperatures, friction drift (re-run characterize
+17. [code] ✓ Live health monitor `nova_health` (2026-12-02). Still open: health over time: temperatures, friction drift (re-run characterize
     monthly and compare), CAN error rates.
 18. [code] Watchdog between the node and systemd (sd_notify) so a hung node is restarted safely.
 19. [code] Config signing / versioning: the node logs the config hash; the policy should refuse
@@ -177,6 +176,40 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
 ---
 
 ## Diary
+
+### 2026-12-02 night (Claude, JP asleep): manual, health monitor, research
+- **`docs/MANUAL.md`**: the handbook. Part I explains every part (computers, leg, motors, loop,
+  modes, every safety layer, configs, limits math, leadscrews, brake, CAN, health, sim,
+  measurements). Part II has the setup from a blank Pi, a bench session, situation playbooks,
+  bring-up, changing limits/gains/caps, the pre-policy checklist. Part III has the numbers,
+  gains, ros2_control, the file map, the glossary, lessons.
+  Items marked **[JP: fill in]**: motor supply voltage and fuse, e-stop wiring, termination.
+- **README rewritten** as getting started + hardware setup. The old README is
+  `docs/REFERENCE.md` (unchanged content, links fixed).
+- **`nova_health`** (heartbeat): report-only monitor, one per Pi. Publishes `/nova/health` (2 Hz)
+  and per-component `/diagnostics`. It watches:
+  - each node's liveness and rate;
+  - motors: lost, fault bits, temperature, feedback age;
+  - real-time and wake-up lateness, bus errors;
+  - sensors;
+  - the Pi: CPU temperature, under-voltage (rpi_volt hwmon, not the deprecated `get_throttled`, which made the kernel WARN), disk, load, CAN watchdog `REBOOT NEEDED`.
+
+  Tests are in `tools/tests/test_health.py`. Checked in the simulator: it found the live under-voltage and a dead node.
+- **traj_test `--past-limit`** (knee only): the target goes beyond the limit on purpose. In the simulator it was 0.14° past at 0.6 s and 0.29° past at 0.4 s. **Claude did NOT run it on the robot**: nobody was at the e-stop. JP runs it (above).
+- **Findings on this Pi (read-only):**
+  - 111 under-voltage events since Dec 1 14:41, still recurring.
+  - The kernel log has the Pi 5 `mcp251xfd` regression (raspberrypi/linux#6644): `echo_skb 0 is occupied` in `mcp251xfd_handle_tefif` at 17:48:51, and a bus-off at 22:51:31.
+  - The kernel is 6.8.0-1068-raspi, PREEMPT_DYNAMIC (not RT). No `isolcpus`, governor `ondemand`.
+  - eth0 has hardware PTP timestamps.
+- **Research** (`docs/research/reports/Humanoid control stack reliability.md`, notes in `research_notes/`):
+  - the low-level safety other teams use;
+  - sim-to-real for QDD actuators (gains must match training);
+  - ros2_control vs custom (keep the custom node for the legs);
+  - real-time Pi 5: the Ubuntu `realtime-kernel --variant=raspi` cut the worst wake-up from 1.8 ms to 0.22 ms in a 2026 study;
+  - time sync, IMU, contact.
+
+  The new tasks are R1-R13, S0 and S7 in `docs/TASKS.md`.
+- **PD gains:** they are still the sim's. The policy must be trained with the gains that run on the robot, so pick them once before the final training (TASKS S0, MANUAL §22). Hip pitch is about 4x more damped than the usual rule.
 
 ### 2026-12-02 (Claude; JP on the bench)
 - JP's bench run, 2026-12-02 evening:

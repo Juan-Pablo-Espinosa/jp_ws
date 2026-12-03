@@ -1,7 +1,7 @@
 # NOVA control architecture
 
 How the pieces fit, what must never change, and where new work plugs in. Read this before your
-first pull request. Details of every number: `README.md`; history and open items: `docs/NOTEBOOK.md`.
+first pull request. Details of every number: `docs/REFERENCE.md` and `docs/MANUAL.md`; history and open items: `docs/NOTEBOOK.md`.
 
 ## 1. The robot, computer by computer
 
@@ -81,6 +81,7 @@ Topics and services are relative to the instance namespace `<ns>` (`/nova` lower
 | `<ns>/control/{calibrate_zero,prismatic_set_zero}` | `nova_msgs/JointNames` | calibration |
 | `<ns>/estop` | `std_msgs/Bool` | software e-stop latch |
 | `/diagnostics` | status `<ns>/controller` | carries `config_hash` (tools use it to know which config runs), `body_part`, loop timing, latency |
+| `/nova/health` | `diagnostic_msgs/DiagnosticStatus` | from `nova_health` (one per Pi), 2 Hz: OK / WARN / ERROR for the whole robot. **Anything that starts motion must refuse when it is ERROR or missing.** Report-only: the monitor never commands the motors |
 
 ## 4. Invariants (never break these; each has a test or a tool guard)
 
@@ -106,6 +107,7 @@ Topics and services are relative to the instance namespace `<ns>` (`/nova` lower
 | add a sensor (IMU, foot contacts) | a new package publishing `<ns>/observations` with `source: sensors` (the fields `imu`, `contacts` exist). Never touches the controller. |
 | run a policy | subscribe `<ns>/observations`, publish `<ns>/actions` at 50 Hz (every joint). Later: in-process thread on its own core. |
 | add a bench tool | use `tools/nova_link.py` (connection, config guards, recording, safe shutdown); add pure-function tests in `tools/tests/`. |
+| watch something new (health) | a pure check function in `src/nova_control/scripts/nova_health` + a test in `tools/tests/test_health.py`. It reports; only the controller (or a supervisor that can only DAMP, task R1) acts. |
 | add a safety rule | `Controller::safetyChecks()` in `controller.cpp` + a unit test in `test_controller.cpp` + JP review. |
 | change behaviour of the controller | test first (`test/test_controller.cpp`, simulated motors), then `scripts/check_all.sh --sim`, then the bench (weak first). |
 
@@ -115,5 +117,6 @@ Topics and services are relative to the instance namespace `<ns>` (`/nova` lower
   observes the arm state (positions + targets) over the Pi-to-Pi link; trained with randomized
   delay; link watchdog -> safe stand.
 * IMUs (BNO085 on SPI1 + ICM-20948 on I2C1) and foot contacts straight into the lower-body Pi.
-* systemd watchdog, session logging to the SSD, health monitor, ros2_control front-end when the
-  arms need MoveIt.
+* systemd watchdog, session logging to the SSD, ros2_control front-end when the arms need
+  MoveIt. Health monitor: done (`nova_health`); a supervisor that DAMPs on bad health, fall
+  detection and an "OK to run" e-stop are tasks R1-R4.

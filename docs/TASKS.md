@@ -1,4 +1,4 @@
-# Tasks (2026-12-01): ready to become GitHub issues
+# Tasks (updated 2026-12-02): ready to become GitHub issues
 
 Split so people can work **in parallel without blocking each other**: each stream lives mostly in
 its own files / package / limb. JP decides the final assignment; suggestions below follow the
@@ -29,7 +29,7 @@ Difficulty: ● small · ●● medium · ●●● large. Area colours as in CO
   passes ON that Pi. *Done when* `read_leg.py --once` (with `NOVA_CONFIG=` the arm config) lists
   every arm motor online. (`read_leg.py` picks motors by bus name, so it works for arms.)
 - **U3 ●● Directions, ranges, zeros** for every arm joint (same procedure as the leg:
-  `docs/BENCH_TESTS.md`, README "Changing a joint range"). *Done when* `measured_ranges_deg` and
+  `docs/BENCH_TESTS.md`, MANUAL §18). *Done when* `measured_ranges_deg` and
   the calibration file are filled and `bench_check.py` passes at weak with
   `NOVA_NS=/nova/upper NOVA_CONFIG=... NOVA_STATE=~/jp_ws/state/upper`.
 - **U4 ●● Arm leadscrews**: zero, direction, power-cycle test, 3-turn power-off test, travel
@@ -48,6 +48,13 @@ Difficulty: ● small · ●● medium · ●●● large. Area colours as in CO
   and a missing CAN interface: it must fail cleanly).
 
 ## S. Sensors + reliability (suggested: Skye) 🟢 new package / 🟡 node
+- **S0 ●● Gains settled together with training** (Skye's PD work belongs here). The policy only
+  works with the gains it was trained with (MANUAL §22). Propose one kp/kd per joint from the
+  measured inertia (MANUAL §21) with the rule kp = J·ω², kd = 2ζ·J·ω (ω ≈ 10 Hz, ζ ≈ 2), check
+  each in the simulator and with `traj_test.py` on the policy level (lag, overshoot, sag), and
+  hand the table to JP **before the final training**. Hip pitch today is ~4× more damped than
+  the rule (kd/kp 0.24). *Done when* a table with traj_test evidence per joint is in NOTEBOOK
+  and JP has trained with it. Never change `nova_robot.yaml` gains without a retrain.
 - **S1 ●●● `nova_sensors` package: BNO085 over SPI1 + ICM-20948 over I2C1** on the lower-body
   Pi (pins: NOTEBOOK "Pi 5 GPIO budget"; enabling SPI1 needs `dtoverlay=spi1-1cs`, JP does
   it). Publish `/nova/observations` with `source: sensors` (`imu`, `imu_valid`) at >= 200 Hz with
@@ -63,15 +70,22 @@ Difficulty: ● small · ●● medium · ●●● large. Area colours as in CO
   in a separate thread that **drops data rather than ever blocking the control loop**, with
   rotation. *Done when* a 30 min simulator run logs everything and unplugging the SSD changes
   nothing for the controller (test that in the simulator).
+- **S7 ●● Kernel CAN driver regression.** This Pi logged the Pi 5 `mcp251xfd` bug
+  (raspberrypi/linux#6644: `echo_skb ... occupied` in `mcp251xfd_handle_tefif`). Watch for a kernel
+  that fixes it (Ubuntu raspi updates; pin a known-good one), and
+  measure bus load at 200 Hz with both legs (the bug shows near 40 %; the research estimates ~35 %
+  per channel for us). Mitigations to try: spread the transmits across the 5 ms period, a lower
+  SPI clock, a USB-CAN adapter as plan B. The RT kernel does NOT fix it (seen on RT too). *Done when* a 1-hour
+  bench soak (JP present) logs zero tefif/echo_skb lines.
 - **S5 ●● systemd watchdog** (`sd_notify`) for `nova_control`: a hung node gets restarted (the
   motors went limp after 200 ms already). *Done when* killing the control thread in the
   simulator leads to a restart and a log line.
-- **S6 ● Health report**: a script that compares all `state/readings/*/report.txt` over time
+- **S6 ● Wear report**: a script that compares all `state/readings/*/report.txt` over time
   (friction up = wear; torque up = binding). *Done when* it prints a table per joint.
 
 ## J. JP (RL + lower body)
-- **J1 ● Finish the leg baseline**: `characterize.py` all joints twice + leadscrews; set
-  `brake_decel` per joint and the leadscrew torque of the weak/medium levels (NOTEBOOK A4).
+- **J1 ✓ Leg baseline** (done 2026-12-02): characterize twice, inertia/gravity/brake per joint,
+  leadscrew torques. Left: the knee `--past-limit` brake test on the robot (MANUAL §10).
 - **J2 ●●● Policy runtime on the Pi**: ONNX runtime, observation builder that matches the sim
   exactly (unit-tested against recorded sim observations), policy thread on its own core,
   benchmark with a dummy model of the right size.
@@ -81,13 +95,47 @@ Difficulty: ● small · ●● medium · ●●● large. Area colours as in CO
 - **J5 ●●● Training side**: actuator model with the measured friction (incl. the knee's
   stiction), noise, latency randomization, arm state as an input of the leg policy.
 
+## R. Reliability (from the 2026-12-02 research, `docs/research/reports/`) - anyone
+Small, separate pieces on top of the core. 🟢 = new script/package, 🔴 = core, JP reviews.
+- **R1 ●● Supervisor** 🟢: reads `/nova/health` (both Pis) and the Jetson heartbeat; when the
+  policy or the Jetson goes silent or health is ERROR, it calls `/nova/control/damp`. It may only
+  ever command DAMP / e-stop, never motion. *Done when* tested in the simulator by killing each
+  input.
+- **R2 ●● Fall detection** 🔴: in the 200 Hz loop, base tilt > 60° (or gravity's upright component
+  < 0.7) for N ticks -> latched DAMP (needs S1's IMU). *Done when* unit-tested with a fake IMU and
+  shown in the simulator.
+- **R3 ●● Software e-stop as "OK to run"** 🔴: today `/nova/estop` is a latch you publish to;
+  make the operator station send a periodic OK and DAMP when it stops (wireless e-stop pattern).
+- **R4 ●● Hardware e-stop design** (with JP): what it cuts (motor power through a contactor),
+  where the buttons are, a wireless option, the stop ladder (DAMP first, power cut second).
+  *Done when* a wiring diagram is in MANUAL §15.
+- **R5 ●● Real-time kernel trial**: `sudo pro enable realtime-kernel --variant=raspi` (Ubuntu Pro,
+  free personal), `isolcpus=2,3`, governor `performance`, IRQ affinity, then `cyclictest` and the
+  node's own wake-up lateness, before/after. *Done when* the numbers are in NOTEBOOK.
+- **R6 ● canTimeout read-back** 🔴: read parameter 0x7028 back after enable like the torque cap.
+- **R7 ●● Decode motor fault bits** 🔴: names (over-temp, over-current, under-voltage, encoder…)
+  in events, `novactl status` and `nova_health` instead of hex flags.
+- **R8 ●● Thermal derating** 🔴: lower the torque cap smoothly between the warn and fault
+  temperatures instead of a single cut-off.
+- **R9 ● Bus voltage**: read the motors' supply voltage (if the protocol gives it) into
+  `nova_health`; warn on sag.
+- **R10 ● Stale-action check** 🔴: a sequence number or `header.stamp` age check on
+  `/nova/actions` (reject old or repeated actions, not only absent ones).
+- **R11 ●● ONNX runtime benchmark on the Pi 5**: install onnxruntime (pip in a venv), time an
+  MLP of the policy's size, 10 000 runs, report p50/p99/max with the control thread running.
+- **R12 ●● Time sync between the Pis**: chrony with hardware timestamps (`eth0` supports PTP),
+  lower-body Pi as master; feeds U6.
+- **R13 ●● ros2_control on the arms** (with MoveIt): run `nova_ros2_control` on the upper-body
+  Pi in the simulator first, then on the arm at weak.
+
 ## H. Handoff polish (before inviting contributors)
-- **H1 ●● README "ready-to-go setup"** like `Juan-Pablo-Espinosa/robstride-motor-control`: the
-  hardware (2 Pis, 2 PiCAN FD Duo, 4 CAN buses, wiring + termination, power, e-stop), photos /
-  diagram, step-by-step from a blank Pi to `move.py`, then the library overview. *Done when* a new
-  person sets up a Pi from it alone.
+- **H1 ● README hardware setup**: written 2026-12-02 (README §2, MANUAL §15). Left: photos /
+  wiring diagram and the **[JP: fill in]** items (motor supply, e-stop wiring, termination).
+- **H2 ● Repo name**: the code is already called NOVA control; the GitHub repo is still `jp_ws`.
+  Suggestion: rename the GitHub repo to `nova-control` when the team joins (GitHub redirects
+  the old URL; the folder `~/jp_ws` can stay, nothing in the code depends on it). JP decides.
 
 ## Later (anyone, after the above)
 - ros2_control front-end tested on the robot (needed when the arms use MoveIt).
 - Fault-injection soak test in the simulator (motor dropouts, bus errors, policy stops) for hours.
-- Fall detection; leadscrew limit switches when the hardware exists.
+- Leadscrew limit switches when the hardware exists.

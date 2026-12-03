@@ -66,7 +66,7 @@ python3 tools/move.py                                                           
 
 ## Where things are written down
 
-* `README.md` - how to run everything; every safety behaviour.
+* `README.md` - getting started + hardware setup. `docs/MANUAL.md` - the handbook (what everything is, what to do in each situation). `docs/REFERENCE.md` - every detail of the node.
 * `docs/ARCHITECTURE.md` - how it fits together, interfaces, invariants.
 * `docs/TASKS.md` - what is left, by stream, with "done when".
 * `docs/NOTEBOOK.md` - diary + insights. Add a short entry when you learn something the hard way.

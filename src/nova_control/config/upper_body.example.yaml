@@ -5,7 +5,7 @@
 #  each with revolute joints and leadscrew (prismatic) segments that work like the legs' ones.
 #  EVERY number here is a PLACEHOLDER (models, ids, directions, ranges, gains): copy this file to
 #  upper_body.yaml and fill it in from the real arm, step by step, exactly like the leg was done
-#  (README "Status and plan", docs/BENCH_TESTS.md).
+#  (docs/REFERENCE.md "Status and plan", docs/BENCH_TESTS.md).
 #
 #  Run it (on the upper-body Pi):
 #    ros2 launch nova_control nova_control.launch.py config_file:=<upper_body.yaml> namespace:=/nova/upper

@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""nova_health: the robot-wide heartbeat and health monitor (one per Pi).
+
+It watches, without ever touching a motor:
+  * every control node instance (namespaces, e.g. /nova and /nova/upper): is it alive (observations
+    arriving, how fast), its mode, every motor (online, faults, temperature, feedback age), the
+    node's own diagnostics (loop timing, real-time, CAN bus state);
+  * the sensors node, when `expect_sensors` is on (IMU rate + validity);
+  * the Pi itself: CPU temperature, under-voltage (rpi_volt hwmon), load, free disk, the
+    CAN watchdog's status files.
+
+Publishes
+  /nova/health        diagnostic_msgs/DiagnosticStatus, 2 Hz: the ONE summary (OK / WARN / ERROR /
+                      STALE + the worst problems). It is also the monitor's own heartbeat: if it
+                      stops arriving, the monitor is dead.
+  /diagnostics        one status per component ("nova_health: ..."), for rqt_robot_monitor.
+
+It REPORTS; it does not command the robot. The controller already makes every safety decision
+(faults -> DAMP); a slow, non-real-time monitor must never fight it. A policy / operator UI /
+the Jetson should read /nova/health and refuse to start (or stop asking) when it is ERROR.
+
+    ros2 run nova_control nova_health                         # lower body (/nova)
+    ros2 run nova_control nova_health --ros-args -p instances:="['/nova','/nova/upper']" -p expect_sensors:=true
+    ros2 run nova_control nova_health --print                 # also prints the summary every second
+"""
+import os
+import shutil
+import sys
+import time
+
+OK, WARN, ERROR, STALE = 0, 1, 2, 3
+LEVEL_NAME = {OK: 'OK', WARN: 'WARN', ERROR: 'ERROR', STALE: 'STALE'}
+
+# Thresholds (documented in docs/MANUAL.md "Health monitor")
+OBS_DEAD_S = 0.5          # no observation for this long: the control node is dead / hung
+OBS_RATE_WARN_HZ = 150.0  # expected 200
+FEEDBACK_AGE_WARN_MS = 30.0
+SENSOR_DEAD_S = 0.2
+SENSOR_RATE_WARN_HZ = 150.0
+CPU_TEMP_WARN_C, CPU_TEMP_ERROR_C = 75.0, 82.0   # the Pi 5 throttles at 85
+DISK_WARN_GB = 2.0
+LATE_WARN_US = 1000       # control-loop wake-up late by more than 1 ms (a 5 ms period)
+
+
+
+# ----------------------------------------------------------------------------- pure logic (tested)
+def check_instance(ns, now, last_obs_t, rate_hz, obs, diag, temp_warn=70.0, temp_fault=85.0):
+    """One control node instance. obs: dict from the latest Observation (or None), diag: dict of
+    the node's own /diagnostics key/values (or None). -> list of (level, message)."""
+    out = []
+    if last_obs_t is None:
+        return [(ERROR, '%s: no observations ever received (node not running? wrong ROS domain?)' % ns)]
+    age = now - last_obs_t
+    if age > OBS_DEAD_S:
+        return [(ERROR, '%s: control node silent for %.1f s (dead or hung)' % (ns, age))]
+    if rate_hz < OBS_RATE_WARN_HZ:
+        out.append((WARN, '%s: observations at %.0f Hz (expected 200)' % (ns, rate_hz)))
+    if obs:
+        mode = obs.get('mode', '')
+        if mode == 'DAMP':
+            out.append((WARN, '%s: DAMP - %s' % (ns, obs.get('last_event', ''))))
+        for m in obs.get('motors', []):
+            if not m.get('enabled') and not m.get('online'):
+                continue  # not used in this config
+            name = m['name']
+            if m.get('enabled') and not m.get('online'):
+                out.append((ERROR, '%s: motor %s lost' % (ns, name)))
+            if m.get('fault_flags'):
+                out.append((ERROR, '%s: motor %s fault flags 0x%02x' % (ns, name, m['fault_flags'])))
+            t = m.get('temperature', 0.0)
+            if t >= temp_fault - 5.0:
+                out.append((ERROR, '%s: motor %s %.0f C (fault at %.0f)' % (ns, name, t, temp_fault)))
+            elif t >= temp_warn:
+                out.append((WARN, '%s: motor %s %.0f C (warn at %.0f)' % (ns, name, t, temp_warn)))
+            if m.get('online') and m.get('feedback_age_ms', 0.0) > FEEDBACK_AGE_WARN_MS:
+                out.append((WARN, '%s: motor %s feedback %.0f ms old' % (ns, name, m['feedback_age_ms'])))
+    if diag:
+        if diag.get('realtime') == 'NO':
+            out.append((WARN, '%s: control thread not real-time' % ns))
+        try:
+            late = int(diag.get('max_wakeup_late_us', '0'))
+            if late > LATE_WARN_US:
+                out.append((WARN, '%s: control loop woke up %d us late' % (ns, late)))
+        except ValueError:
+            pass
+        for b in diag.get('bus_problems', []):
+            out.append((ERROR, '%s: %s' % (ns, b)))
+    return out
+
+
+def check_sensors(ns, now, last_t, rate_hz, imu_valid):
+    if last_t is None:
+        return [(ERROR, '%s: no sensor data ever (sensors node not running?)' % ns)]
+    if now - last_t > SENSOR_DEAD_S:
+        return [(ERROR, '%s: sensors silent for %.2f s' % (ns, now - last_t))]
+    out = []
+    if rate_hz < SENSOR_RATE_WARN_HZ:
+        out.append((WARN, '%s: sensors at %.0f Hz' % (ns, rate_hz)))
+    if not imu_valid:
+        out.append((ERROR, '%s: IMU not valid' % ns))
+    return out
+
+
+def check_system(cpu_temp_c, undervolt_now, undervolt_events, free_gb, load1, ncpu, can_status):
+    """undervolt_now: the Pi's supply is too low right now (rpi_volt in0_lcrit_alarm);
+    undervolt_events: how many separate under-voltage events this monitor has seen."""
+    out = []
+    if cpu_temp_c is not None:
+        if cpu_temp_c >= CPU_TEMP_ERROR_C:
+            out.append((ERROR, 'Pi CPU %.0f C (throttles at 85: add cooling)' % cpu_temp_c))
+        elif cpu_temp_c >= CPU_TEMP_WARN_C:
+            out.append((WARN, 'Pi CPU %.0f C' % cpu_temp_c))
+    if undervolt_now:
+        out.append((ERROR, 'Pi UNDER-VOLTAGE now: fix the 5 V / 5 A supply (brown-out = CAN/SD errors, resets)'))
+    elif undervolt_events:
+        out.append((WARN, 'Pi had %d under-voltage event(s) since the monitor started' % undervolt_events))
+    if free_gb is not None and free_gb < DISK_WARN_GB:
+        out.append((WARN, 'only %.1f GB free disk' % free_gb))
+    if load1 is not None and ncpu and load1 > 0.9 * ncpu:
+        out.append((WARN, 'CPU load %.1f on %d cores' % (load1, ncpu)))
+    for iface, line in sorted((can_status or {}).items()):
+        if 'REBOOT NEEDED' in line:
+            out.append((ERROR, '%s: %s' % (iface, line)))
+    return out
+
+
+def summarize(problems):
+    """-> (level, message). The message lists the worst problems first."""
+    if not problems:
+        return OK, 'all healthy'
+    level = max(p[0] for p in problems)
+    worst = [m for lv, m in sorted(problems, key=lambda p: -p[0])]
+    msg = '; '.join(worst[:4]) + (' (+%d more)' % (len(worst) - 4) if len(worst) > 4 else '')
+    return level, msg
+
+
+def bus_problems_from_status(name, level, message):
+    """A control node's bus status ('<ns>/bus/<bus>') -> problem text if it is an error."""
+    return ['%s: %s' % (name.split('/')[-1], message)] if level >= ERROR else []
+
+
+# ----------------------------------------------------------------------------- system readers
+def read_cpu_temp():
+    try:
+        with open('/sys/class/thermal/thermal_zone0/temp') as f:
+            return int(f.read().strip()) / 1000.0
+    except (OSError, ValueError):
+        return None
+
+
+def read_undervoltage():
+    """True / False from the rpi_volt hwmon (the supported interface; the old firmware
+    get_throttled file prints a kernel 'deprecated' WARNING on every read), None if unknown."""
+    try:
+        for d in os.listdir('/sys/class/hwmon'):
+            base = os.path.join('/sys/class/hwmon', d)
+            with open(os.path.join(base, 'name')) as f:
+                if f.read().strip() != 'rpi_volt':
+                    continue
+            with open(os.path.join(base, 'in0_lcrit_alarm')) as f:
+                return f.read().strip() == '1'
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def read_can_status(d='/run/nova-can'):
+    out = {}
+    try:
+        for fn in os.listdir(d):
+            if fn.startswith('status-'):
+                with open(os.path.join(d, fn)) as f:
+                    out[fn[len('status-'):]] = f.read().strip()
+    except OSError:
+        pass
+    return out
+
+
+# ----------------------------------------------------------------------------- ROS node
+def main():
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+    from nova_msgs.msg import Observation
+
+    class Health(Node):
+        def __init__(self, print_summary):
+            super().__init__('nova_health')
+            self.instances = list(self.declare_parameter('instances', ['/nova']).value)
+            self.expect_sensors = bool(self.declare_parameter('expect_sensors', False).value)
+            self.state_dir = os.path.expanduser(self.declare_parameter('state_dir', '~/jp_ws/state').value)
+            self.temp_warn = float(self.declare_parameter('motor_temp_warn_c', 70.0).value)
+            self.temp_fault = float(self.declare_parameter('motor_temp_fault_c', 85.0).value)
+            self.print_summary = print_summary
+            self.inst = {ns: dict(last=None, times=[], obs=None, diag=None, bus={},
+                                  s_last=None, s_times=[], imu_valid=False) for ns in self.instances}
+            qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
+            for ns in self.instances:
+                self.create_subscription(Observation, ns.rstrip('/') + '/observations',
+                                         lambda m, ns=ns: self.on_obs(ns, m), qos)
+            self.create_subscription(DiagnosticArray, '/diagnostics', self.on_diag, 20)
+            self.pub = self.create_publisher(DiagnosticStatus, '/nova/health', 10)
+            self.diag_pub = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
+            self.create_timer(0.5, self.tick)
+            self.last_print = 0.0
+            self.uv_prev, self.uv_events = False, 0
+            self.KeyValue, self.DiagnosticStatus, self.DiagnosticArray = KeyValue, DiagnosticStatus, DiagnosticArray
+            self.get_logger().info('nova_health watching %s%s' % (', '.join(self.instances),
+                                                                  ' + sensors' if self.expect_sensors else ''))
+
+        def on_obs(self, ns, m):
+            now = time.monotonic()
+            st = self.inst[ns]
+            if m.source == 'sensors':
+                st['s_last'] = now
+                st['s_times'].append(now)
+                st['imu_valid'] = m.imu_valid
+                return
+            st['last'] = now
+            st['times'].append(now)
+            st['obs'] = dict(mode=m.controller_mode, last_event=m.last_event,
+                             motors=[dict(name=x.name, online=x.online, enabled=x.enabled,
+                                          fault_flags=x.fault_flags, temperature=x.temperature,
+                                          feedback_age_ms=x.feedback_age_ms) for x in m.motors])
+
+        def on_diag(self, msg):
+            for s in msg.status:
+                if s.name.startswith('nova_health'):
+                    continue
+                for ns in self.instances:
+                    p = ns.rstrip('/')
+                    if s.name == p + '/controller':
+                        self.inst[ns]['diag'] = {kv.key: kv.value for kv in s.values}
+                    elif s.name.startswith(p + '/bus/'):
+                        self.inst[ns]['bus'][s.name] = bus_problems_from_status(s.name, s.level, s.message)
+
+        @staticmethod
+        def rate(times, now):
+            while times and now - times[0] > 1.0:
+                times.pop(0)
+            return float(len(times))
+
+        def tick(self):
+            now = time.monotonic()
+            comps = []
+            for ns, st in self.inst.items():
+                diag = dict(st['diag'] or {})
+                diag['bus_problems'] = [b for v in st['bus'].values() for b in v]
+                comps.append(('instance ' + ns, check_instance(
+                    ns, now, st['last'], self.rate(st['times'], now), st['obs'], diag,
+                    self.temp_warn, self.temp_fault)))
+                if self.expect_sensors:
+                    comps.append(('sensors ' + ns, check_sensors(
+                        ns, now, st['s_last'], self.rate(st['s_times'], now), st['imu_valid'])))
+            try:
+                free = shutil.disk_usage(self.state_dir if os.path.isdir(self.state_dir) else '/').free / 1e9
+            except OSError:
+                free = None
+            uv = read_undervoltage()
+            if uv and not self.uv_prev:
+                self.uv_events += 1
+                self.get_logger().warn('Pi under-voltage (event %d)' % self.uv_events)
+            self.uv_prev = bool(uv)
+            comps.append(('system', check_system(read_cpu_temp(), uv, self.uv_events, free, os.getloadavg()[0],
+                                                 os.cpu_count(), read_can_status())))
+            arr = self.DiagnosticArray()
+            arr.header.stamp = self.get_clock().now().to_msg()
+            allp = []
+            for name, probs in comps:
+                lv, msg = summarize(probs)
+                s = self.DiagnosticStatus(level=bytes([min(lv, 2)]), name='nova_health: ' + name,
+                                          message=msg, hardware_id='nova')
+                arr.status.append(s)
+                allp += probs
+            self.diag_pub.publish(arr)
+            lv, msg = summarize(allp)
+            summ = self.DiagnosticStatus(level=bytes([min(lv, 2)]), name='nova_health', message=msg,
+                                         hardware_id='nova')
+            summ.values = [self.KeyValue(key='level', value=LEVEL_NAME[lv]),
+                           self.KeyValue(key='problems', value=str(len(allp)))]
+            self.pub.publish(summ)
+            if self.print_summary and now - self.last_print >= 1.0:
+                self.last_print = now
+                print('%s %-5s %s' % (time.strftime('%H:%M:%S'), LEVEL_NAME[lv], msg), flush=True)
+
+    rclpy.init(args=sys.argv)
+    node = Health('--print' in sys.argv)
+    from rclpy.executors import ExternalShutdownException
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

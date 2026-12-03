@@ -161,6 +161,29 @@ class Identification(unittest.TestCase):
             self.assertAlmostEqual(p['load'], 0.1, places=6)
 
 
+class PastLimitTest(unittest.TestCase):
+    """traj_test --past-limit verdict: the joint must stop at the limit."""
+    def test_stops_at_the_limit_passes(self):
+        lim = math.radians(0.5)
+        q = [math.radians(x) for x in (-40, -20, -5, 0.0, 0.6, 0.9, 0.7)]
+        past, probs = tt.past_limit_verdict(q, lim, +1, [])
+        self.assertAlmostEqual(math.degrees(past), 0.4, places=6)
+        self.assertEqual(probs, [])
+
+    def test_overrun_fails(self):
+        past, probs = tt.past_limit_verdict([0.0, math.radians(3.0)], math.radians(0.5), +1, [])
+        self.assertTrue(probs and 'past the limit' in probs[0])
+
+    def test_lower_limit_and_faults(self):
+        lim = math.radians(-99.5)
+        past, probs = tt.past_limit_verdict([math.radians(-99.0)], lim, -1, ['FAULT: x'])
+        self.assertEqual(past, 0.0)
+        self.assertEqual(probs, ['event: FAULT: x'])
+
+    def test_only_the_knee(self):
+        self.assertEqual(tt.PAST_LIMIT_JOINTS, ('knee',))
+
+
 class Trajectory(unittest.TestCase):
     def test_perfect_tracking_has_no_lag_and_passes(self):
         q, v = tt.profile('minjerk', 0.0, 1.0, 1.0)
