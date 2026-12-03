@@ -208,6 +208,11 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
       Hip roll: a 20 N m cap is barely more than its 16.5 N m of gravity, so it brakes very early on the bench.
     - Unit tests: J-aware decel at the strong cap with gravity pulling toward the limit gives no hard-stop hit; without the brake it hits.
     - Lesson: a config inertia 10x too small makes the brake start too late (it overran in a test), so always use the largest measured inertia.
+  - **Limit tests on the real leg, policy level, after the change** (`traj_20261202-2306..2307`):
+    - The startup log printed the planned decel for every joint as expected.
+    - hip yaw 0 → 87° in 0.6 s, linear: furthest point 86.91° at a peak of 2.85 rad/s. That is 3.1° from the limit and about 9° from the hard stop. No overshoot, no brake warning, no fault.
+    - knee −10 → −97° in 0.8 s: furthest −92.7° (sag). PASS.
+    - Not tested yet: a target AT or beyond the limit at speed. traj_test keeps its endpoints 2° inside.
   - **brake_decel caveat (the reason for the change above):** the configured decel is NOT scaled to the running torque cap. Hip pitch at the strong cap of 40 N m can only decelerate at about (40 − 14) / 0.49 ≈ 53 rad/s², and half of that, for margin, is about 26: below the default of 30. Proposed fix (core, needs JP): use min(decel, 0.5 · (cap − gravity) / J) with the running cap.
 - JP approved leadscrew torque weak 1.2 / medium 1.5 N m (move.py LEVELS). Docs: 2 Pis, 2 nodes,
   4 CAN buses. Task H1 (README hardware setup like robstride-motor-control).
