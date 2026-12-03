@@ -71,3 +71,4 @@ python3 tools/move.py                                                           
 * `docs/TASKS.md` - what is left, by stream, with "done when".
 * `docs/NOTEBOOK.md` - diary + insights. Add a short entry when you learn something the hard way.
 * `docs/BENCH_TESTS.md` - hardware procedures.
+* `docs/COMMANDS.md` - every command, what it does, how to combine them.

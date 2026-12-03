@@ -5,6 +5,8 @@ RobStride MIT mode, owns every safety decision, publishes all motor observations
 joint position targets. The walking policy runs on a Jetson at 50 Hz and talks to this node over
 ROS 2 topics. Independent from `~/gr0x-motor` and `~/gr0x_robot_ws`; do not modify those.
 
+**All commands in one place: [`docs/COMMANDS.md`](docs/COMMANDS.md)** (what each does, the modes, recipes, troubleshooting).
+
 **Learning the system? Start with [`learning/`](learning/README.md)** (7 lessons, exercises with self-checks, a simulator - no robot needed).
 
 **Team: start with [`CONTRIBUTING.md`](CONTRIBUTING.md)** (setup, workflow, hardware rules),
