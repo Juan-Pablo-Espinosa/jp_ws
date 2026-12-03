@@ -179,6 +179,21 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
 ## Diary
 
 ### 2026-12-02 (Claude; JP on the bench)
+- JP's bench run, 2026-12-02 evening:
+  - **CAN watchdog on real hardware (motor power off):** "no ACK" was diagnosed correctly. It reset once after 10 s and the status line came back. When power came on: "sending again".
+  - **Motors that just powered on** report raw 0 in their first frame (hip yaw "outside range", leadscrew "jumped 5.9 rad"). The node re-resolved both correctly; the leadscrews read 0.01 mm afterwards.
+  - **Leadscrews at weak 1.2 N m:** OK, no jam. They peak at about 0.9 N m when retracting to 0.
+  - **characterize, run 1 for the hips** (`char_20261202-2221..2226`):
+    - Friction (moving / breakaway, N m): hip pitch 0.90 / 1.52, roll 0.44 / 0.95, yaw 0.26 / 0.39, knee 0.78 / 1.39.
+    - Gravity: hip pitch 13.9, roll 16.3, knee 5.0 N m.
+    - Viscous b = 0 everywhere. All joints show stiction (1.5 to 2.2x).
+    - J: knee 0.166 is trustworthy (spread 12 %; it was 0.211 the time before). The hip J values are NOT (spread 68 to 104 %). They need more excitation.
+  - **characterize prismatic** stopped with "no action for 150 ms": it held only the leadscrews, and only revolute targets refresh the watchdog. Fixed in `nova_link.Link.start`, which now always holds every powered revolute joint. Checked in the simulator.
+  - **traj_test on the policy level:**
+    - hip yaw ±40° in 0.6 s, linear: lag 85 ms, no overshoot, 13 % of the cap.
+    - knee −5 → −80° in 0.8 s: lag 135 / 95 ms, 4.3° sag at −80°, 15 % of the cap.
+    - Both PASS.
+  - **brake_decel caveat:** the configured decel is NOT scaled to the running torque cap. Hip pitch at the strong cap of 40 N m can only decelerate at about (40 − 14) / 0.49 ≈ 53 rad/s², and half of that, for margin, is about 26: below the default of 30. Proposed fix (core, needs JP): use min(decel, 0.5 · (cap − gravity) / J) with the running cap.
 - JP approved leadscrew torque weak 1.2 / medium 1.5 N m (move.py LEVELS). Docs: 2 Pis, 2 nodes,
   4 CAN buses. Task H1 (README hardware setup like robstride-motor-control).
 - JP's launch printed "CAN TX stuck - driver crashed?". can0 was fine afterwards (ERROR-ACTIVE,

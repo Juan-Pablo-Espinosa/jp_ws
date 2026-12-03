@@ -177,6 +177,10 @@ class Link:
             if not ok or self.wait_mode(('STANDBY', 'DAMP', 'DISABLED'), 180) != 'STANDBY':
                 sys.exit('did not reach STANDBY: %s' % self.snap()[2])
         js = self.snap()[3]
+        # ALWAYS hold every powered revolute joint too: only revolute targets refresh the node's
+        # action watchdog (bench 2026-12-02: `characterize --joints prismatic` sent only the
+        # leadscrews -> DAMP after 150 ms).
+        joints = list(joints) + [n for n in self.powered()[0] if n not in joints]
         self.set({n: js[n][2] if math.isfinite(js[n][2]) else mv.DEFAULTS.get(n, 0.0) for n in joints})
         self.sending.set()
         ok, text = self.call('arm')
