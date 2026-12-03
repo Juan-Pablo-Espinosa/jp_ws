@@ -17,6 +17,17 @@
 
 namespace nova {
 
+double effectiveBrakeDecel(double configured, double cap, double cap_full, double inertia, double gravity) {
+  constexpr double kMin = 5.0;
+  double d;
+  if (inertia > 0.0)
+    d = 0.5 * (cap - gravity) / inertia;  // half of what the cap can do against gravity: margin
+  else
+    d = cap_full > 0.0 ? configured * std::min(1.0, cap / cap_full) : configured;
+  return std::min(configured, std::max(kMin, d));
+}
+
+
 namespace {
 
 [[noreturn]] void fail(const std::string& where, const std::string& why) {
@@ -73,6 +84,10 @@ JointParams loadJoint(const YAML::Node& n, const std::string& where) {
   j.max_tracking_error = opt<double>(n, "max_tracking_error", 0.0, where);
   j.brake_decel = opt<double>(n, "brake_decel", 0.0, where);
   if (!std::isfinite(j.brake_decel) || j.brake_decel < 0) fail(where, "brake_decel must be >= 0");
+  j.inertia = opt<double>(n, "inertia", 0.0, where);
+  j.gravity = opt<double>(n, "gravity", 0.0, where);
+  if (!std::isfinite(j.inertia) || j.inertia < 0) fail(where, "inertia must be >= 0 (kg*m^2, 0 = unknown)");
+  if (!std::isfinite(j.gravity) || j.gravity < 0) fail(where, "gravity must be >= 0 (N*m)");
   if (!(j.min < j.max)) fail(where, "min must be < max");
   if (j.max - j.min >= 2.0 * M_PI - 0.7)
     fail(where, "range must be smaller than ~2pi-0.7 rad so the motor turn can be resolved");

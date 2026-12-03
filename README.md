@@ -306,7 +306,11 @@ Set `enabled: false` on a bus (or a single motor) to run without it.
   motor itself brakes (MIT velocity target = the allowed speed, kd raised). A fast policy move
   ends AT the limit instead of in the hard stop (model: overrun 0.9 rad -> < 0.06 rad; the hard
   stop is 6 deg past the limit). At rest nothing changes. Event `WARNING ... limit brake`.
-  Default 30 rad/s^2 is conservative: replace with the values from `characterize.py`.
+  **The decel follows the RUNNING torque cap** (2026-12-02): with the measured `inertia` and
+  `gravity` of a joint the brake plans with min(`brake_decel`, 0.5 * (torque_limit - gravity) /
+  inertia), at least 5 rad/s^2; without them `brake_decel * torque_limit / full torque`. So bench
+  levels (low caps) brake earlier by themselves. The startup log prints the value per joint
+  (`limit brake plans with ...`). Right leg values measured 2026-12-02 (`nova_robot.yaml`).
 * **Over-speed**: a revolute/ankle joint measured faster than `joint_velocity_limit` (15 rad/s)
   for 15 ms, or any motor whose speed reading is pinned at its model maximum (the reading
   saturates there, so the real speed is unknown) -> fault. Catches runaways and wrong

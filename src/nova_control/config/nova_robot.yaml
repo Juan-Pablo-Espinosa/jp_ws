@@ -129,18 +129,31 @@ x-gains:
   # what the policy was trained with. Do NOT tune them on the robot without retraining.
   # max_rate/max_accel/max_tracking_error only apply to RAMPED targets (policy_targets: limited,
   # i.e. the bench tools); with passthrough the policy's q* goes straight to the PD like the sim.
+  # Limit brake per joint (JP approved 2026-12-02): brake_decel = ceiling (rad/s^2); inertia
+  # (kg*m^2) + gravity (N*m) measured on the RIGHT leg by tools/characterize.py on 2026-12-02
+  # (char_20261202-2221..2243, two runs; inertia = the LARGEST shake value seen, so the brake
+  # starts early rather than late). The node then plans with 0.5*(running cap - gravity)/inertia,
+  # so bench caps get a gentler brake automatically; the startup log prints the value per joint.
+  # hip roll / yaw are shared with the left leg (same hardware, unmeasured there).
+  # Ceilings yaw / knee 60 for the first bench runs (physics would allow ~80-90 at the strong cap);
+  # raise only after a limit-approach traj_test shows no overrun. A too-SMALL inertia here makes
+  # the brake start too late (unit test with a 10x heavier plant overran): never guess it lower.
   hip_pitch_l: &hip_pitch_l
     {min: -2.00, max: 2.00, default: 0.0881, kp: 75.0, kd: 18.04, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5}
   hip_pitch_r: &hip_pitch_r
-    {min: -2.00, max: 2.00, default: -0.0884, kp: 75.0, kd: 18.04, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5}
+    {min: -2.00, max: 2.00, default: -0.0884, kp: 75.0, kd: 18.04, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5,
+     brake_decel: 70.0, inertia: 0.73, gravity: 14.0}
   hip_roll: &hip_roll_joint
-    {min: -0.79, max: 0.79, default: 0.0, kp: 35.0, kd: 13.21, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5}
+    {min: -0.79, max: 0.79, default: 0.0, kp: 35.0, kd: 13.21, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5,
+     brake_decel: 30.0, inertia: 0.74, gravity: 16.5}
   hip_yaw: &hip_yaw_joint
-    {min: -0.79, max: 0.79, default: 0.0, kp: 35.0, kd: 2.17, max_rate: 5.0, max_accel: 60.0, damping_kd: 2.0, max_tracking_error: 0.5}
+    {min: -0.79, max: 0.79, default: 0.0, kp: 35.0, kd: 2.17, max_rate: 5.0, max_accel: 60.0, damping_kd: 2.0, max_tracking_error: 0.5,
+     brake_decel: 60.0, inertia: 0.056, gravity: 0.6}
   knee_l: &knee_l
     {min: -2.09, max: 2.09, default: 0.30, kp: 75.0, kd: 7.05, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5}
   knee_r: &knee_r
-    {min: -2.09, max: 2.09, default: -0.30, kp: 75.0, kd: 7.05, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5}
+    {min: -2.09, max: 2.09, default: -0.30, kp: 75.0, kd: 7.05, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5,
+     brake_decel: 60.0, inertia: 0.221, gravity: 5.1}
   # ANKLE RANGES ARE DELIBERATELY SMALL. With crank 29.2 mm / follower 63.2 mm the linkage
   # can only swing ~0.96 rad of pitch IN TOTAL (shared with roll), far less than the sim's
   # +-0.87 / +-0.44. Measure the real mechanical range (BENCH_TESTS.md test 6) before widening.

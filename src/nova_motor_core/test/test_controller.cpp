@@ -1,4 +1,5 @@
 // End-to-end tests of the controller against simulated RobStride motors (no hardware).
+#include <functional>
 #include <gtest/gtest.h>
 
 #include <cstdio>
@@ -986,10 +987,16 @@ namespace {
 // Policy drives a joint hard past its limit; returns how far past the limit the joint went (1.0 if
 // it faulted out of range) and whether the limit brake fired.
 std::pair<double, bool> overrunPastLimit(double brake_decel, const std::string& J = "right_hip_yaw",
-                                         int id = 11, double inertia = 0.6) {
+                                         int id = 11, double inertia = 0.6,
+                                         const std::function<void(Rig&)>& setup = nullptr) {
   Rig r;
   r.cfg.safety.policy_targets = TargetMode::Passthrough;
   r.cfg.safety.limit_brake_decel = brake_decel;
+  for (auto& m : r.cfg.motors) {  // the mechanism with a plain decel (plant J is set per test,
+    m.joint.brake_decel = 0.0;    // the yaml's measured J would not match it)
+    m.joint.inertia = m.joint.gravity = 0.0;
+  }
+  if (setup) setup(r);
   r.make({}, {});
   r.right.motor(id).inertia = inertia;
   r.toStandby();
@@ -1029,6 +1036,40 @@ TEST(LimitBrake, EveryHipJointLightOrHeavyStopsWithoutRinging) {
       const auto [over, fired] = overrunPastLimit(30.0, J, id, inertia);
       EXPECT_LT(over, 0.05) << J << " inertia " << inertia;  // hard stop is 0.105 past the limit
     }
+}
+
+TEST(LimitBrake, PlansWithTheRunningTorqueCapNotTheFullOne) {
+  // JP 2026-12-02: hip pitch at the strong bench cap (40 N*m) can only brake at ~0.5*(40-14)/0.73
+  EXPECT_NEAR(effectiveBrakeDecel(70, 120, 120, 0.73, 14.0), 70.0, 1e-9);           // full cap: ceiling
+  EXPECT_NEAR(effectiveBrakeDecel(70, 40, 120, 0.73, 14.0), 0.5 * 26 / 0.73, 1e-9);  // strong bench
+  EXPECT_NEAR(effectiveBrakeDecel(30, 20, 60, 0.74, 16.5), 5.0, 1e-9);   // cap ~ gravity: the floor
+  EXPECT_NEAR(effectiveBrakeDecel(30, 40, 120, 0.0, 0.0), 10.0, 1e-9);   // J unknown: scaled by cap
+  EXPECT_NEAR(effectiveBrakeDecel(30, 200, 120, 0.0, 0.0), 30.0, 1e-9);  // never above the ceiling
+}
+
+TEST(LimitBrake, RealHipPitchAtTheStrongBenchCapStopsBeforeTheHardStop) {
+  // the measured leg (J 0.73 worst case, 14 N*m gravity) driven at the strong bench cap
+  auto strong = [](Rig& r) {
+    for (auto& m : r.cfg.motors)
+      if (m.name == "right_hip_pitch") {  // as in nova_robot.yaml (measured 2026-12-02)
+        m.torque_limit = 40.0;
+        m.joint.brake_decel = 70.0;
+        m.joint.inertia = 0.73;
+        m.joint.gravity = 14.0;
+      }
+  };
+  auto with_gravity = [&](double decel) {
+    return overrunPastLimit(decel, "right_hip_pitch", 9, 0.73, [&](Rig& r) {
+      strong(r);
+      r.right.motor(9).gravity = 14.0;
+      r.right.motor(9).gravity_zero = -1.0;  // pulls TOWARDS the upper limit: the hard case
+    });
+  };
+  const auto [without, f0] = with_gravity(0.0);
+  const auto [with, f1] = with_gravity(30.0);
+  EXPECT_GT(without, 0.105) << "not meaningful: no hard-stop hit without the brake";
+  EXPECT_LT(with, 0.05) << "overran by " << with << " rad";
+  EXPECT_TRUE(f1);
 }
 
 TEST(LimitBrake, NormalMotionAwayFromLimitsIsUntouched) {

@@ -40,7 +40,18 @@ struct JointParams {
   // Limit brake: the deceleration (rad/s^2) this joint can count on when braking (see
   // safety.limit_brake_decel). 0 = use the safety value. tools/characterize.py suggests one.
   double brake_decel = 0.0;
+  // Measured by tools/characterize.py (use the LARGEST inertia seen: braking earlier is safe).
+  // With them the brake never counts on more deceleration than the RUNNING torque cap gives:
+  // 0.5 * (torque_limit - gravity) / inertia (bench caps are much lower than full). 0 = unknown:
+  // the decel is then scaled by torque_limit / the motor's full torque.
+  double inertia = 0.0;  // kg*m^2, whole joint (rotor + limb below it)
+  double gravity = 0.0;  // N*m, worst-case gravity torque on the joint
 };
+
+// The deceleration (rad/s^2) the limit brake may count on for a joint driven with `cap` N*m
+// (the running torque limit) by a motor whose full torque is `cap_full`. Never more than
+// `configured`; never below 5 (a brake that plans with ~0 would never let the joint move).
+double effectiveBrakeDecel(double configured, double cap, double cap_full, double inertia, double gravity);
 
 struct PrismaticParams {
   double lead_mm = 8.0;            // mm of travel per motor revolution

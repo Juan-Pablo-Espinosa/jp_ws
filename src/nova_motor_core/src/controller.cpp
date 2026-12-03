@@ -304,6 +304,12 @@ std::vector<std::string> Controller::startupReport() const {
     out.push_back(j.name + ": limits [" + fmt(j.jp->min) + ", " + fmt(j.jp->max) + "] rad = [" +
                   fmt(j.jp->min * 180.0 / M_PI, 1) + ", " + fmt(j.jp->max * 180.0 / M_PI, 1) + "] deg (" +
                   src + "), default " + fmt(j.jp->default_pos));
+    if (j.kind == JointKind::Revolute && cfg_.safety.limit_brake_decel > 0)
+      out.push_back("  limit brake plans with " + fmt(brakeDecel(j), 1) + " rad/s^2 (" +
+                    (j.jp->inertia > 0 ? "measured J " + fmt(j.jp->inertia, 3) + ", gravity " +
+                                             fmt(j.jp->gravity, 1) + " N*m"
+                                       : std::string("J unknown: scaled by the torque cap")) +
+                    ", cap " + fmt(motors_[j.motor].cfg->torque_limit, 1) + " N*m)");
   }
   for (const auto& a : ankles_) {
     out.push_back(a.kin->describe());
@@ -383,6 +389,12 @@ constexpr double kResetAfterHungS = 2.0, kResetAfterBusOffS = 3.0, kResetAfterNo
 constexpr double kResetIntervalS = 20.0;
 constexpr int kMaxResets = 3;
 }  // namespace
+
+double Controller::brakeDecel(const JointRt& j) const {
+  const auto& m = motors_[j.motor];
+  const double configured = j.jp->brake_decel > 0 ? j.jp->brake_decel : cfg_.safety.limit_brake_decel;
+  return effectiveBrakeDecel(configured, m.cfg->torque_limit, m.spec->t_max, j.jp->inertia, j.jp->gravity);
+}
 
 void Controller::watchBuses(TimePoint now) {
   if (bus_watch_.size() < buses_.size()) bus_watch_.resize(buses_.size());
@@ -1627,7 +1639,7 @@ void Controller::computeCommands(TimePoint now) {
     // limit brake: aims short of the limit by the braking distance; brakes in the motor if too fast
     j.braking = false;
     if ((mode_ == RobotMode::Standby || mode_ == RobotMode::Active) && cfg_.safety.limit_brake_decel > 0) {
-      const double decel = j.jp->brake_decel > 0 ? j.jp->brake_decel : cfg_.safety.limit_brake_decel;
+      const double decel = brakeDecel(j);
       const BrakeCmd b = limitBrake(j.target, j.pos, j.vel, j.jp->min, j.jp->max, decel,
                                     cfg_.safety.soft_stop_zone, m.cfg->torque_limit, m.cfg->joint.kd,
                                     m.spec->kd_max);

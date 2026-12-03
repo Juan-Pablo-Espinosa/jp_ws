@@ -314,6 +314,7 @@ class Controller {
   };
   std::vector<BusWatch> bus_watch_;
   void watchBuses(TimePoint now);
+  double brakeDecel(const JointRt& j) const;  // limit-brake decel for this joint at its running cap
   Calibration cal_;
   double dt_;
 

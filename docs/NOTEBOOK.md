@@ -193,7 +193,22 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
     - hip yaw ±40° in 0.6 s, linear: lag 85 ms, no overshoot, 13 % of the cap.
     - knee −5 → −80° in 0.8 s: lag 135 / 95 ms, 4.3° sag at −80°, 15 % of the cap.
     - Both PASS.
-  - **brake_decel caveat:** the configured decel is NOT scaled to the running torque cap. Hip pitch at the strong cap of 40 N m can only decelerate at about (40 − 14) / 0.49 ≈ 53 rad/s², and half of that, for margin, is about 26: below the default of 30. Proposed fix (core, needs JP): use min(decel, 0.5 · (cap − gravity) / J) with the running cap.
+  - **Leadscrews (char_20261202-224048):** drag is 0.67 to 0.84 N m on the upper and about 0.5 on the lower. Rule of thumb: a cap below about 1.37 N m stalls the upper one at speed. Weak (1.2 N m at 5 mm/s) is OK, medium (1.5) is OK.
+  - **Second characterize run:** hip pitch J 0.512 (spread 16 %, now trustworthy). Knee J 0.157 vs 0.166 before. The roll and yaw J values still scatter. Moving friction repeats within 5 %; breakaway varies ±30 %.
+  - **DONE (JP said yes): the limit brake now follows the running cap.**
+    - The joint config has `inertia` / `gravity` (the LARGEST measured inertia).
+    - Ceilings: hip pitch 70, roll 30, yaw and knee 60.
+    - What the brake plans with, in rad/s²:
+
+      | level | hip pitch | roll | yaw | knee |
+      |---|---|---|---|---|
+      | weak | 5 | 5 | 39 | 6.6 |
+      | strong / policy | 17.8 | 5 | 60 | 60 |
+
+      Hip roll: a 20 N m cap is barely more than its 16.5 N m of gravity, so it brakes very early on the bench.
+    - Unit tests: J-aware decel at the strong cap with gravity pulling toward the limit gives no hard-stop hit; without the brake it hits.
+    - Lesson: a config inertia 10x too small makes the brake start too late (it overran in a test), so always use the largest measured inertia.
+  - **brake_decel caveat (the reason for the change above):** the configured decel is NOT scaled to the running torque cap. Hip pitch at the strong cap of 40 N m can only decelerate at about (40 − 14) / 0.49 ≈ 53 rad/s², and half of that, for margin, is about 26: below the default of 30. Proposed fix (core, needs JP): use min(decel, 0.5 · (cap − gravity) / J) with the running cap.
 - JP approved leadscrew torque weak 1.2 / medium 1.5 N m (move.py LEVELS). Docs: 2 Pis, 2 nodes,
   4 CAN buses. Task H1 (README hardware setup like robstride-motor-control).
 - JP's launch printed "CAN TX stuck - driver crashed?". can0 was fine afterwards (ERROR-ACTIVE,

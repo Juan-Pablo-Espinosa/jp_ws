@@ -115,6 +115,8 @@ class SimNode : public rclcpp::Node {
     std::vector<nova::CanTransport*> tr;
     for (auto& b : buses_) tr.push_back(b.get());
     ctl_ = std::make_unique<nova::Controller>(cfg_, tr, cal, pstates);
+    std::printf("controller startup report (as the real node prints it):\n");
+    for (const auto& l : ctl_->startupReport()) std::printf("  %s\n", l.c_str());
     std::fflush(stdout);
 
     // ---- ROS interface: same names as nova_control (relative to the namespace)
