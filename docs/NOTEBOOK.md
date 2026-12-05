@@ -5,13 +5,18 @@ adds an entry at the end of a session and keeps **What is left** true. Rules: `C
 
 ---
 
-## Next bench session (JP): first powered ankle test (after the sign check)
+## Next bench session (JP): powered ankle sign test
 
-1. **Check the ankle signs in IsaacLab first** (docs/RL_TRAINING_NOTES.md §1): `right_ankle_roll
-   = +0.2` seen from behind must lift the OUTSIDE edge of the right foot; `right_ankle_pitch =
-   +0.2` must put the toes DOWN. If not, flip the signs in `ankle_linear_r` before step 2.
-2. Enable the ankle motors (`enabled: false` -> remove on ids 15 and 16), `make-config`, simulator.
-3. Weak: small pitch (±5°), then small roll (±5°); compare the foot with the phone.
+Leg hanging free, foot clear of everything. Ankle roll sign is confirmed in the URDF (JP); pitch
+(+ = toes down) still to confirm in IsaacLab, but the test below checks both on the leg anyway.
+```bash
+cd ~/jp_ws && scripts/check_all.sh && source install/setup.bash
+python3 tools/ankle_test.py make-config
+ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/ankle_test.yaml
+# second terminal:
+cd ~/jp_ws && source install/setup.bash && python3 tools/ankle_test.py      # 5 deg moves
+```
+Answer y/n after each move. Bring back `state/readings/ankle_test_*.txt`.
 
 ---
 
@@ -190,6 +195,15 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
   every pose with its note.
 - New **`docs/RL_TRAINING_NOTES.md`**: signs, measured limits (coupled ankle table), ankle
   transmission + torque, gains, actuator data, randomization ranges, open items.
+- Later the same day (JP): **roll sign confirmed in the URDF** (+ = CCW seen from behind, as in the
+  config). JP: the measured ends are pretty much the linkage singularity -> new
+  `measured_ranges_deg: ankle_margin: 10.0` (motor deg, ankle motors only; the rest keeps 6).
+  Core change: `RobotConfig::ankle_range_margin` (config.cpp / controller.cpp) + 2 tests (83 pass).
+  The node's right-ankle box is now pitch −11.5..+12.5°, roll ±10°: the sim's default pitch
+  (12.5°) is ON the limit. Open decision for training (RL_TRAINING_NOTES §2).
+- New **`tools/ankle_test.py`**: powered sign test on the leg (only the 2 ankle motors, 3 N·m,
+  ramped, flat start/end, ±5° moves, y/n per move, wrong answer -> DAMP + what to flip). Checked
+  in the simulator both ways (all yes -> PASS; a "no" -> DAMP, exit 1). Not run on the leg.
 
 ### 2026-12-04 (Claude; JP on the ankle)
 - **The Pi froze during the ankle session. Cause: `check_bus.py` probed the EMPTY can1.**

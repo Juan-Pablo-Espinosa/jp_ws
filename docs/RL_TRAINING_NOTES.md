@@ -27,21 +27,14 @@ before training: set the joint to +0.2 rad in IsaacLab, look at the robot, compa
 | knee | leg straight | sim + (raw angle going down, right leg); the right knee bends to NEGATIVE angles (range −99.5°..0°) | JP 2026-11-22 |
 | leadscrews | 0 mm = shortest | + = longer (mm) | bench 2026-11-23 |
 | **ankle pitch** | foot flat, leg straight (set by eye) | **toes DOWN** | measured 2026-12-05 |
-| **ankle roll** | foot flat | **foot turns CCW seen from BEHIND the robot** = right foot: **outside edge up** | measured 2026-12-05; JP: "the URDF positive is CCW" |
+| **ankle roll** | foot flat | **foot turns CCW seen from BEHIND the robot** = right foot: **outside edge up** | **confirmed in the URDF by JP 2026-12-05** (+ command turns it CCW seen from behind) |
 
-### ⚠ Check the ankle roll sign in the URDF (not done yet)
-"CCW" depends on where you look from:
-- If the roll axis in the URDF is **+x (forward)**, the right-hand rule makes + roll **CCW seen
-  from the FRONT**, which is **CW seen from behind**. That lifts the robot's LEFT side of each
-  foot, i.e. the INSIDE edge of the right foot.
-- Our hardware config uses **+ = CCW seen from behind (right foot: outside edge up)**.
+### Ankle roll sign: confirmed in the URDF (JP, 2026-12-05)
+A + roll command in the URDF turns the foot **CCW seen from behind** (right foot: outside edge
+up). The hardware config uses the same convention. Still to confirm in IsaacLab: `right_ankle_pitch
+= +0.2` puts the **toes down**.
 
-These two agree only if the URDF roll axis is **−x**, or if "CCW" in the URDF was meant from
-behind. **Test:** in IsaacLab set `right_ankle_roll = +0.2`, look from behind, and see which edge
-of the right foot goes up. Outside edge → matches. Inside edge → flip the roll signs in
-`ankle_linear_r` (`left_roll` and `right_roll`) before the ankle is ever enabled.
-
-Do the same for pitch: `right_ankle_pitch = +0.2` must put the **toes down**.
+On the leg, `tools/ankle_test.py` checks both with small powered moves (you confirm by eye).
 
 ### ⚠ The default ankle pitch (0.2186 rad = 12.5°)
 The sim's standing pose has `ankle_pitch = +0.2186` on both feet. With our sign that is **12.5°
@@ -68,35 +61,41 @@ the node at start-up. **Train with limits at or inside these.**
 | hip yaw | −90 .. +90 | ±45.3 | |
 | knee | −99.5 .. +0.5 | ±119.7 | right knee: 0 = straight, bends negative |
 | upper / lower leadscrew | **0 .. 85 mm** | 5 .. 95 mm | **85 is a hard cap, never above** (close to crashing). Targets > 85 are cut to 85. |
-| ankle pitch | −27.5 (toes up) .. +29.4 (toes down) mechanical | ±50 | **coupled with roll**, see below |
-| ankle roll | about ±24 mechanical | ±25 | **coupled with pitch** |
+| ankle pitch | −27.5 (toes up) .. +29.4 (toes down) at the stops | ±50 | **coupled with roll**, see below |
+| ankle roll | about ±24 at the stops | ±25 | **coupled with pitch** |
+
+**The measured ankle ends are near the linkage singularity** (the crank lines up with the rod:
+the foot barely moves per motor turn and the linkage can snap over; one free sweep went 225° past
+flat on the right motor). So the ankle motors keep **10° of motor (~4° of foot)** clear of each
+measured end (`measured_ranges_deg: ankle_margin: 10.0`), instead of the 6° the other joints
+keep. Never train or command the ankle to the stops.
 
 ### The ankle range is COUPLED (pitch and roll share the two motors)
 Each ankle motor has a fixed range. Pitch uses both motors in the same direction, roll in
 opposite directions. So **the more you roll, the less you can pitch**. With the measured matrix
-and the motor ranges (6° margin), the pitch range for a given roll range is:
+and the motor ranges minus the 10° ankle margin, the pitch range for a given roll range is:
 
 | roll range | pitch range available |
 |---|---|
-| 0 | −24.0 .. +27.1 |
-| ±5° | −18.6 .. +21.7 |
-| ±8° | −15.4 .. +18.4 |
-| ±10° | −13.2 .. +16.3 |
-| ±12° | −11.0 .. +14.1 |
-| ±15° | −7.8 .. +10.9 |
-| ±20° | −2.4 .. +5.5 |
+| 0 | −22.3 .. +25.4 |
+| ±5° | −16.9 .. +20.0 |
+| ±8° | −13.7 .. +16.8 |
+| ±10° | −11.5 .. +14.6 |
+| ±12° | −9.4 .. +12.4 |
+| ±15° | −6.1 .. +9.2 |
 
-**What the node does today:** it shrinks the pitch/roll box until all four corners fit. With the
-config's pitch −23..+25 / roll ±20 it ends at **pitch −12.4..+13.5°, roll ±10.8°**.
+**What the node does today:** it shrinks the pitch/roll box (all four limits by the same factor)
+until all four corners fit. With the config's pitch −23..+25 / roll ±20 it ends at **pitch
+−11.5..+12.5°, roll ±10°**.
 
-**Problem:** the default pitch (+12.5°) sits just under that +13.5° limit, inside the 0.1 rad
-(5.7°) soft-stop zone. Around the standing pose the node would fade the policy's pitch targets.
+**Problem:** the sim's default pitch (+12.5°) is now ON the +12.5° limit (and inside the 0.1 rad
+soft-stop zone). Near the standing pose the node would fade the policy's pitch targets.
 Before the ankle is enabled under a policy, decide one of:
 1. **Train with the coupled limit.** In the sim, project the ankle targets onto the motor-range
    constraint: `m = A·q`, each motor within its range (equations in §3). This is the most honest
    option and keeps the full workspace.
-2. **Train with a box that fits** and contains the default with room around it, e.g. roll ±8°
-   and pitch −15..+18° (default 12.5° has 6° above it). Then set the same box in the config.
+2. **Train with a box that fits** and contains the default with room around it, e.g. roll ±5°
+   and pitch −16.9..+20° (default 12.5° has 7.5° above it). Then set the same box in the config.
 3. **Change the default pitch** in training to something nearer 0.
 
 The node can be changed to use the motor-range constraint directly instead of a box (ask JP;
@@ -229,7 +228,8 @@ Never randomize a **sign**. Signs must be right (§1).
 
 ## 8. Checklist before training a policy for the real robot
 
-- [ ] Every row of §1 checked in IsaacLab (+0.2 rad test), ankle roll in particular.
+- [ ] Every row of §1 checked in IsaacLab (+0.2 rad test). Ankle roll: done (JP). Ankle pitch: to do.
+- [ ] `tools/ankle_test.py` PASS on the leg.
 - [ ] The default pose is reachable on the hardware (ankle pitch 12.5° vs the coupled limit, §2).
 - [ ] Joint limits in the sim at or inside §2; leadscrews 0..85 mm.
 - [ ] Ankle: coupled range + coupled torque modelled, or a box that fits (§2, §3).

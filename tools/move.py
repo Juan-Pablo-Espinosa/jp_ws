@@ -152,7 +152,7 @@ def fnv1a(path):
 
 def find_config(hash_):
     """The config file the node is running (matched by hash), or None."""
-    cands = [os.path.join(STATE, 'move_%s.yaml' % lv) for lv in LEVELS] + [os.path.join(STATE, 'weak_test.yaml'), MAIN]
+    cands = [os.path.join(STATE, 'move_%s.yaml' % lv) for lv in LEVELS] + [os.path.join(STATE, 'weak_test.yaml'), os.path.join(STATE, 'ankle_test.yaml'), MAIN]
     for p in cands:
         if os.path.exists(p) and fnv1a(p) == hash_:
             return p

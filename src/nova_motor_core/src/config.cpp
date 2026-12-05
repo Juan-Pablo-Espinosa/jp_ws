@@ -319,9 +319,12 @@ RobotConfig loadRobotConfig(const std::string& path) {
     const double margin = finite(opt<double>(ranges, "margin", 6.0, w), w, "margin");
     if (margin < 0 || margin > 30) fail(w, "margin must be within 0..30 degrees");
     c.range_margin = margin * kDeg;
+    const double ankle_margin = finite(opt<double>(ranges, "ankle_margin", margin, w), w, "ankle_margin");
+    if (ankle_margin < 0 || ankle_margin > 30) fail(w, "ankle_margin must be within 0..30 degrees");
+    c.ankle_range_margin = ankle_margin * kDeg;
     for (const auto& kv : ranges) {
       const auto name = kv.first.as<std::string>();
-      if (name == "margin") continue;
+      if (name == "margin" || name == "ankle_margin") continue;
       const int mi = c.findMotor(name);
       if (mi < 0) fail(w, "unknown motor '" + name + "'");
       auto& m = c.motors[mi];
@@ -340,7 +343,8 @@ RobotConfig loadRobotConfig(const std::string& path) {
       m.raw_hi = std::max(v[0], v[1]) * kDeg;
       if (m.raw_hi - m.raw_lo > 2.0 * M_PI - 0.7)
         fail(w, name + ": range must be smaller than ~320 deg so the motor turn can be resolved");
-      if (m.raw_hi - m.raw_lo - 2 * c.range_margin < 5 * kDeg)
+      const double mg = m.role == MotorRole::Ankle ? c.ankle_range_margin : c.range_margin;
+      if (m.raw_hi - m.raw_lo - 2 * mg < 5 * kDeg)
         fail(w, name + ": less than 5 deg left after removing the margin at both ends");
       m.has_raw_range = true;
     }

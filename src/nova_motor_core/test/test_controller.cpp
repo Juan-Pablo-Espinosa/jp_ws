@@ -823,6 +823,38 @@ TEST(MeasuredRanges, MeasuredHardwareRangeWinsOverConfig) {
   EXPECT_NEAR(limitsOf(*r.ctl, "left_hip_yaw").max, r.cfg.motors[r.cfg.findMotor("left_hip_yaw")].joint.max, 1e-9);
 }
 
+TEST(MeasuredRanges, AnkleKeepsItsOwnLargerMarginAwayFromTheSingularity) {
+  // JP 2026-12-05: the measured ankle ends are close to the linkage toggle -> more clearance
+  const auto ankleLimits = [](double ankle_margin_deg) {
+    Rig r;
+    r.cfg.range_margin = 6 * kD;
+    r.cfg.ankle_range_margin = ankle_margin_deg * kD;
+    setRange(r.cfg, "right_knee_pitch", 110, 210);
+    setRange(r.cfg, "right_ankle_motor_left", 30, 150);
+    setRange(r.cfg, "right_ankle_motor_right", 30, 150);
+    r.make(calZeros(r.cfg, 150 * kD, 90 * kD), {});
+    JointParams pitch;
+    for (const auto& a : r.ctl->config().ankles)
+      if (a.name == "right_ankle") pitch = a.pitch;
+    return std::make_pair(pitch, limitsOf(*r.ctl, "right_knee_pitch"));
+  };
+  const auto [p6, k6] = ankleLimits(6);
+  const auto [p16, k16] = ankleLimits(16);
+  // the knee does not care about the ankle margin
+  EXPECT_NEAR(k6.min, k16.min, 1e-12);
+  EXPECT_NEAR(k6.max, k16.max, 1e-12);
+  // the ankle box gets smaller (or stays, if the config box already fits)
+  EXPECT_LE(p16.max, p6.max + 1e-12);
+  EXPECT_GE(p16.min, p6.min - 1e-12);
+  EXPECT_LT(p16.max - p16.min, p6.max - p6.min);
+}
+
+TEST(MeasuredRanges, AnkleMarginDefaultsToTheGeneralMargin) {
+  const auto c = loadRobotConfig(NOVA_EXAMPLE_CONFIG);
+  EXPECT_GE(c.ankle_range_margin, 0.0);
+  EXPECT_GE(c.ankle_range_margin, c.range_margin);  // the real config: ankle at least as careful
+}
+
 TEST(MeasuredRanges, ZeroOutsideTheRangeRefusesToEnable) {
   Rig r;
   setRange(r.cfg, "right_knee_pitch", 110, 210);

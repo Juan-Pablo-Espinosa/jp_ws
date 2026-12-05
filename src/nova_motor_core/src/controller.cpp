@@ -878,10 +878,13 @@ CommandResult Controller::handle(Command c, const std::vector<std::string>& name
 // limits depend on the joint zero, so they are derived here from range + calibration, and again
 // after every calibration: moving the zero never moves the physical limits.
 void Controller::applyMeasuredRanges() {
-  const double margin = cfg_.range_margin;
-  // range relative to the zero, in joint-positive motor direction, margin removed
+  // range relative to the zero, in joint-positive motor direction, margin removed. Ankle motors
+  // keep their own (larger) margin: the ends of their range are near the linkage singularity.
   const auto relative = [&](const MotorRt& m, double& lo, double& hi, std::string& err) {
     const auto& mc = *m.cfg;
+    const double margin = (mc.role == MotorRole::Ankle && cfg_.ankle_range_margin >= 0)
+                              ? cfg_.ankle_range_margin
+                              : cfg_.range_margin;
     const double centre = 0.5 * (mc.raw_lo + mc.raw_hi);
     // the same physical zero can be recorded on another motor turn
     const double z = centre + std::remainder(*m.zero - centre, kTwoPi);

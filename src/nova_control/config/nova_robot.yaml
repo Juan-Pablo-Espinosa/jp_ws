@@ -105,6 +105,10 @@ safety:
 #  Leadscrews are not here: they use min_mm / max_mm in x-gains.
 measured_ranges_deg:
   margin: 6.0                              # deg kept clear of each end (>= 0.1 rad)
+  # Ankle motors: the measured ends are close to the linkage singularity (toggle), where the
+  # foot barely moves per motor turn and can snap over. Keep 10 deg of MOTOR clear (~4 deg of
+  # foot) at each end instead of 6 (JP 2026-12-05).
+  ankle_margin: 10.0
   # ---- right leg, by hand, 2026-11-22
   right_hip_pitch:         [0.0, 180.0]    # id 9   leg fully forward      -> fully back
   right_hip_roll:          [5.0, 130.0]    # id 10  inward, legs together  -> outward
@@ -166,8 +170,9 @@ x-gains:
   # RIGHT ankle measured 2026-12-05 (phone, 26 poses): pitch -27.5 (toes up) .. +29.4 (toes down),
   # roll about +-24 deg. Limits a few degrees inside: pitch -23..+25 deg, roll +-20 deg.
   # CONVENTION (JP 2026-12-05): pitch + = TOES DOWN; roll + = foot turns CCW SEEN FROM BEHIND
-  # (right foot: OUTSIDE edge up). VERIFY against the URDF/IsaacLab before enabling the ankle
-  # (docs/RL_TRAINING_NOTES.md, "Signs").
+  # (right foot: OUTSIDE edge up). Roll confirmed in the URDF by JP; pitch still to check.
+  # On the leg: tools/ankle_test.py (docs/RL_TRAINING_NOTES.md, "Signs").
+  # The node shrinks this box to fit both motors' ranges (coupled): pitch -11.5..+12.5, roll +-10.
   ankle_pitch_r: &ankle_pitch_r
     {min: -0.40, max: 0.436, default: 0.2186, kp: 150.0, kd: 4.81, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.4}
   ankle_roll: &ankle_roll_joint     # LEFT ankle (not measured yet)

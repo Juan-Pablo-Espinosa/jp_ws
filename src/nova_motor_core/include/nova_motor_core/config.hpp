@@ -166,6 +166,9 @@ struct RtConfig {
 struct RobotConfig {
   std::string source_file;
   double range_margin = 0.0;   // rad kept clear of both ends of every measured range
+  // ankle motors only (rad, motor side): the ends of the ankle range are close to the linkage's
+  // singular (toggle) poses, so they keep more clearance. < 0 = same as range_margin.
+  double ankle_range_margin = -1.0;
   std::string config_hash;         // FNV-1a 64 of the file bytes: which config was running
   double rate_hz = 200.0;
   // true = this config drives the motors at full strength (the real robot). The node then
