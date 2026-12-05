@@ -5,22 +5,13 @@ adds an entry at the end of a session and keeps **What is left** true. Rules: `C
 
 ---
 
-## Next bench session (JP): map the ankle
+## Next bench session (JP): first powered ankle test (after the sign check)
 
-Node STOPPED, motor power on, e-stop released (the ankle motors stay limp: the tool only reads).
-```bash
-cd ~/jp_ws && scripts/check_all.sh && source install/setup.bash
-python3 tools/ankle_explore.py
-#  f  foot flat, hold still ~1 s                 -> provisional zeros
-#  1  pitch only: toes up / down to both ends    -> coupling for pitch
-#  2  roll only: each edge up to both ends       -> coupling for roll
-#  3  free: trace the edge of the range in circles
-#  p  hold a pose, type the measured foot angles "pitch roll" in deg (6-10 poses, phone
-#     inclinometer on the sole; note which way you called +) -> the ankle_linear matrix
-#  q  quit -> report.txt
-journalctl -k -b | grep -iE "mcp251|echo_skb|tefif"   # the kernel CAN bug (dmesg needs sudo)
-```
-Bring back the report. Nothing in the config changes until we read it together.
+1. **Check the ankle signs in IsaacLab first** (docs/RL_TRAINING_NOTES.md §1): `right_ankle_roll
+   = +0.2` seen from behind must lift the OUTSIDE edge of the right foot; `right_ankle_pitch =
+   +0.2` must put the toes DOWN. If not, flip the signs in `ankle_linear_r` before step 2.
+2. Enable the ankle motors (`enabled: false` -> remove on ids 15 and 16), `make-config`, simulator.
+3. Weak: small pitch (±5°), then small roll (±5°); compare the foot with the phone.
 
 ---
 
@@ -175,6 +166,30 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
 ---
 
 ## Diary
+
+### 2026-12-05 (Claude; JP on the ankle)
+- **Right ankle mapped** with `tools/ankle_explore.py` (4 sessions; the good one is
+  `ankle_20261205-122558`, 35 poses with the phone angle typed in).
+  - Matrix (motor rad per foot rad): left_pitch 2.51, left_roll −2.28, right_pitch 2.38,
+    right_roll 2.57. Fit error 1.2° pitch / 0.8° roll rms (≈ phone accuracy); linear is enough.
+    CAD (2.16 / 2.13) was ~13 % low. Poses 1-7 left out (JP: rough); some notes read by hand.
+  - Mechanical range: pitch −27.5 (toes up) .. +29.4 (toes down), roll ≈ ±24°.
+  - Zeros: the fit agrees with `calibration.yaml` to < 1° of foot. Kept.
+  - Signs (JP): pitch + = toes down; roll + = CCW seen from behind = right foot outside edge up.
+    JP says the URDF's + roll is CCW; the viewpoint is still to be checked in IsaacLab.
+- **Config (JP approved):** new `ankle_linear_r` (measured) for the right ankle; the left keeps
+  the CAD `ankle_linear`. Right limits pitch −23..+25°, roll ±20° (new `ankle_roll_r`); right
+  ankle motor ranges re-measured ([16.5, 166.0] / [338.0, 204.2]). Ankle motors stay DISABLED.
+  - The node shrinks the box to fit all corners: **pitch −12.4..+13.5°, roll ±10.8°**. The sim's
+    default ankle pitch (+12.5°) sits inside the soft-stop zone of that box. To decide before a
+    policy uses the ankle (RL_TRAINING_NOTES §2).
+- **ankle_explore fixes:** typed pose text was silently dropped unless it was exactly two
+  numbers (JP lost the angles of session 3). Now any text is saved with the pose (marks.csv
+  `typed` column + notes.txt), angles are read from sentences ("34 deg toes up pitch", "30 deg
+  roll ccw"; no direction word = left as a note, never a guessed sign), and the report lists
+  every pose with its note.
+- New **`docs/RL_TRAINING_NOTES.md`**: signs, measured limits (coupled ankle table), ankle
+  transmission + torque, gains, actuator data, randomization ranges, open items.
 
 ### 2026-12-04 (Claude; JP on the ankle)
 - **The Pi froze during the ankle session. Cause: `check_bus.py` probed the EMPTY can1.**

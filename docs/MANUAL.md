@@ -623,6 +623,9 @@ Always: `scripts/check_all.sh` → `move.py make-config --leadscrews` → simula
 
 ## 20. Before the first policy run
 
+All hardware numbers the training needs (signs, measured limits, the ankle map, gains, friction,
+what to randomize): [`RL_TRAINING_NOTES.md`](RL_TRAINING_NOTES.md).
+
 - [ ] Gains, action scale, default pose and observation order are **identical** in training and on the robot. Ideally one file is read by both.
 - [ ] Policy run on the Pi with ONNX Runtime: inference time measured (expect < 1 ms for an MLP), its own core below the control thread.
 - [ ] The observation builder is checked element by element against IsaacLab with recorded data (joint order, scales, last action, gait clock).

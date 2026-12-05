@@ -111,8 +111,10 @@ measured_ranges_deg:
   right_hip_yaw:           [81.43, 273.43] # id 11  JP 2026-12-01: +-90 deg joint limits = zero 177.43 +-(90 + 6 margin)
   right_knee_pitch:        [98.0, 210.0]   # id 13  extended -> contracted. First measured as 110; the zero pose
                                            # (straight, 104.5) wins: 98 leaves it inside the 6 deg margin
-  right_ankle_motor_left:  [12.3, 148.1]   # id 15  toes up                -> toes down
-  right_ankle_motor_right: [349.0, 221.1]  # id 16  toes up                -> toes down
+  # ankle: by hand at the mechanical limits, 2026-12-05 (ankle_20261205-122558, pitch + roll
+  # sweeps to the stops). Was [12.3, 148.1] / [349.0, 221.1] on 2026-11-22 (pitch only).
+  right_ankle_motor_left:  [16.5, 166.0]   # id 15  min/max over toes up/down + roll both ways
+  right_ankle_motor_right: [338.0, 204.2]  # id 16  min/max over toes up/down + roll both ways
   # ---- left leg: not measured yet
   left_hip_pitch: null
   left_hip_roll: null
@@ -161,10 +163,17 @@ x-gains:
   # the ankle is off until the mapping N_p=3 / N_r=1 is confirmed from CAD).
   ankle_pitch_l: &ankle_pitch_l
     {min: -0.30, max: 0.30, default: 0.2189, kp: 150.0, kd: 4.81, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.4}
+  # RIGHT ankle measured 2026-12-05 (phone, 26 poses): pitch -27.5 (toes up) .. +29.4 (toes down),
+  # roll about +-24 deg. Limits a few degrees inside: pitch -23..+25 deg, roll +-20 deg.
+  # CONVENTION (JP 2026-12-05): pitch + = TOES DOWN; roll + = foot turns CCW SEEN FROM BEHIND
+  # (right foot: OUTSIDE edge up). VERIFY against the URDF/IsaacLab before enabling the ankle
+  # (docs/RL_TRAINING_NOTES.md, "Signs").
   ankle_pitch_r: &ankle_pitch_r
-    {min: -0.30, max: 0.30, default: 0.2186, kp: 150.0, kd: 4.81, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.4}
-  ankle_roll: &ankle_roll_joint
+    {min: -0.40, max: 0.436, default: 0.2186, kp: 150.0, kd: 4.81, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.4}
+  ankle_roll: &ankle_roll_joint     # LEFT ankle (not measured yet)
     {min: -0.20, max: 0.20, default: 0.0, kp: 150.0, kd: 1.645, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.4}
+  ankle_roll_r: &ankle_roll_r       # RIGHT ankle, measured 2026-12-05 (+-20 deg)
+    {min: -0.349, max: 0.349, default: 0.0, kp: 150.0, kd: 1.645, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.4}
   leadscrew: &leadscrew
     lead_mm: 8.0              # 8 mm per motor turn, RS00 directly on the screw
     min_mm: 0.0               # 0 = retracted; right leg zeroed ~10 mm before the hardware collides
@@ -187,7 +196,7 @@ x-gains:
     max_lead_mm: 2.0          # overloaded (slower than asked): the reference waits for the screw + warning
     jam_speed_mm_s: 0.3       # pushing but slower than this for stall_timeout_s -> JAMMED: this leadscrew
                               # holds (stops pushing) + warning; the robot keeps running (no DAMP)
-  ankle_linear: &ankle_linear
+  ankle_linear: &ankle_linear       # LEFT ankle: CAD estimate, not measured (roll signs unchecked)
     # motor_left  = left_pitch  * pitch + left_roll  * roll   (rad, relative to flat foot)
     # motor_right = right_pitch * pitch + right_roll * roll
     # 2.16 = follower 63.2 / crank 29.2 (pitch), 2.13 = roll arm 62.17 / crank 29.2 (roll).
@@ -196,6 +205,15 @@ x-gains:
     left_roll: 2.13
     right_pitch: 2.16
     right_roll: -2.13
+  ankle_linear_r: &ankle_linear_r   # RIGHT ankle, MEASURED 2026-12-05
+    # tools/ankle_explore.py session ankle_20261205-122558: 26 poses (8-35) with the foot angle
+    # read on a phone. Linear fit: foot error rms 1.2 deg pitch / 0.8 deg roll, max 2.5 deg (a
+    # curved model was only ~10 % better: linear is enough). CAD (2.16 / 2.13) was ~13 % low.
+    # Signs: pitch + = toes down; roll + = CCW seen from behind (outside edge up).
+    left_pitch: 2.51
+    left_roll: -2.28
+    right_pitch: 2.38
+    right_roll: 2.57
   ankle_linkage: &ankle_linkage
     # Exact geometry, used when `model: linkage`. OPEN VARIABLES - confirm with CAD.
     crank_mm: 29.20           # driver, on the motor
@@ -292,10 +310,10 @@ ankles:
     pitch_joint: right_ankle_pitch
     roll_joint: right_ankle_roll
     pitch: *ankle_pitch_r
-    roll: *ankle_roll_joint
+    roll: *ankle_roll_r
     model: linear
     gain_match: mean
-    linear: *ankle_linear
+    linear: *ankle_linear_r
     linkage: *ankle_linkage
 
 # Order of joints in /nova/observations (= policy order). SIM: confirm the exact names/order.

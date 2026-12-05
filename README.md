@@ -22,6 +22,7 @@ Each node:
 | [`learning/`](learning/README.md) | a course with exercises and a simulator; no robot needed |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/TASKS.md`](docs/TASKS.md) | team workflow, interfaces and invariants, open tasks |
 | [`docs/NOTEBOOK.md`](docs/NOTEBOOK.md) | the diary: current state, what is left |
+| [`docs/RL_TRAINING_NOTES.md`](docs/RL_TRAINING_NOTES.md) | for policy training: signs, real limits, gains, actuator data, what to randomize |
 | [`docs/REFERENCE.md`](docs/REFERENCE.md) | every detail of the node: safety behaviour, topics, policy interface, ros2_control |
 
 > **Safety first.**

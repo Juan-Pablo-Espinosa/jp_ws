@@ -122,5 +122,55 @@ class CheckBusBuses(unittest.TestCase):
         self.assertEqual(cb.enabled_buses(os.path.join(cfg, 'nova_robot.yaml')), ['can0'])
 
 
+class TypedAngles(unittest.TestCase):
+    # 2026-12-05: JP typed the angles as text ("pitch -20 ...") and the old parser silently
+    # stored the poses WITHOUT angles. Now: words are understood, unreadable text re-asks,
+    # and the typed text is always saved.
+    def test_parse(self):
+        P = ax.parse_angles
+        self.assertEqual(P('-20 0'), (-20.0, 0.0))                       # bare: pitch roll
+        self.assertEqual(P('here is 34 deg toes up pitch'), (-34.0, 0.0))  # toes up = pitch -
+        self.assertEqual(P('HERE IS 34 DEG TOES UKP PITCH'), (-34.0, 0.0))  # typo still "up"
+        self.assertEqual(P('15 deg toes down'), (15.0, 0.0))
+        self.assertEqual(P('here its about 30 deg roll ccw'), (0.0, 30.0))  # ccw = roll +
+        self.assertEqual(P('30 roll cw'), (0.0, -30.0))
+        self.assertEqual(P('12 counterclockwise'), (0.0, 12.0))
+        self.assertEqual(P('about 20 deg pitch toes up, 5 deg roll ccw'), (-20.0, 5.0))
+        self.assertEqual(P('roll 5 ccw and pitch 10 toes down'), (10.0, 5.0))
+        self.assertEqual(P('pitch +20 roll -5'), (20.0, -5.0))
+        self.assertEqual(P('pitch 0 roll 12 cw'), (0.0, -12.0))
+        self.assertEqual(P('flat'), (0.0, 0.0))
+        self.assertIsNone(P('34 deg pitch'))     # no direction: ask again, never guess a sign
+        self.assertIsNone(P('-34'))              # pitch or roll?
+        self.assertIsNone(P('pose 3 is 20 pitch toes up'))
+        self.assertIsNone(P('toes up a lot'))
+
+    def test_jp_sentences_2026_12_05(self):
+        P = ax.parse_angles
+        self.assertEqual(P('about 0 deg in both pitch and roll'), (0.0, 0.0))
+        self.assertEqual(P('pabout 0 in all '), (0.0, 0.0))
+        self.assertEqual(P('0 agin just to calibrate '), (0.0, 0.0))
+        self.assertEqual(P('0 in all pitch and rol'), (0.0, 0.0))
+
+    def test_any_text_is_saved_with_the_pose(self):
+        import io, csv as _csv, tempfile
+        ex = ax.Explorer.__new__(ax.Explorer)
+        ex.dir = tempfile.mkdtemp()
+        ex.events, ex.marks = [], []
+        ex.prompt = 'this pose: '
+        ex.mark_file = io.StringIO()
+        ex.mark_csv = _csv.writer(ex.mark_file)
+        ex.pending = (1.6, 4.7)
+        ex.finish_typing('testing, toes up a lot')        # unreadable: saved anyway, no angles
+        ex.pending = (1.7, 4.6)
+        ex.finish_typing('20 deg toes up pitch')
+        self.assertEqual(ex.marks, [(1.6, 4.7, None, None), (1.7, 4.6, -20.0, 0.0)])
+        self.assertIn('testing, toes up a lot', ex.mark_file.getvalue())
+        with open(os.path.join(ex.dir, 'notes.txt')) as f:
+            notes = f.read()
+        self.assertIn('testing, toes up a lot', notes)
+        self.assertIn('20 deg toes up pitch', notes)
+
+
 if __name__ == '__main__':
     unittest.main()

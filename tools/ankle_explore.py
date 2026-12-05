@@ -22,8 +22,9 @@ Keys (the screen shows them):
   2  start sweeping ROLL only (inside / outside edge up, keep pitch at 0), both ways
   3  free sweep: everything, trace the edge of the range in circles
   p  mark a pose: hold the foot still, press p, type the FOOT angles you measured
-     "pitch roll" in degrees, Enter. 6-10 poses spread over the range give a good fit.
-     Empty line = mark without angles. SIGNS: use the sim's convention for ankle_pitch /
+     in words, Enter: "34 deg toes up", "30 deg roll ccw", "pitch 20 toes down and roll 10 cw",
+     "-20 0" (pitch roll), "flat". ANY text is accepted and saved with the pose; the screen
+     shows the angles it read (or just "note" if it could not: fill those in later). 6-10 poses. SIGNS: use the sim's convention for ankle_pitch /
      ankle_roll (check the joint axes in the URDF). Write down which way you called + in a note
      (key m): if it disagrees with the config, the report says "SIGN DIFFERS".
   m  write a note       q  quit and analyse
@@ -37,6 +38,7 @@ import csv
 import datetime
 import math
 import os
+import re
 import select
 import signal
 import sys
@@ -232,6 +234,52 @@ def analyse(samples, marks, flat, signs, lin):
     return L, res
 
 
+PITCH_WORDS = ('pitch', 'toe', 'toes', 'heel')
+ROLL_WORDS = ('roll', 'ccw', 'cw', 'clockwise', 'counterclockwise', 'anticlockwise', 'edge')
+# direction words -> sign. Convention (= the config): pitch + = TOES DOWN; roll + = CCW (say in a
+# note once which way you look at the foot, e.g. "ccw seen from behind"). If the measurements
+# disagree with the config's signs the report says SIGN DIFFERS, so a wrong guess is caught.
+PITCH_SIGN = ((r'toes?\s+u|heels?\s+d', -1), (r'toes?\s+d|heels?\s+u', +1))   # 'toes ukp' = up
+ROLL_SIGN = ((r'\bccw\b|counter[\s-]?clockwise|anti[\s-]?clockwise', +1), (r'\bcw\b|clockwise', -1))
+
+
+def parse_angles(text):
+    """Foot angles typed at a pose -> (pitch_deg, roll_deg), or None if it can't be read.
+    Free text works: "here its about 30 deg roll ccw", "here is 34 deg toes up pitch",
+    "pitch 20 toes down and roll 10 cw", "pitch -20 roll 5", "-20 0" (= pitch roll), "flat".
+    A DOF that is not mentioned is 0. A direction word (toes up/down, ccw/cw) sets the sign; with
+    words but no direction and no +/- sign it asks again (a typo must not flip a sign silently)."""
+    t = text.lower().replace('\u00b0', ' deg ').replace('º', ' deg ')
+    nums = [float(x) for x in re.findall(r'(?<![\w.])[-+]?\d+(?:\.\d+)?', t)]
+    words = re.findall(r'[a-z]+', t)
+    first = {}
+    for k, w in enumerate(words):
+        for dof, vocab in (('pitch', PITCH_WORDS), ('roll', ROLL_WORDS)):
+            if w in vocab and dof not in first:
+                first[dof] = k
+    dofs = sorted(first, key=first.get)          # the DOFs in the order they are mentioned
+    if not nums:
+        return (0.0, 0.0) if re.search(r'\b(flat|zero|neutral)\b', t) else None
+    if all(n == 0 for n in nums):
+        return 0.0, 0.0                           # "about 0 in both pitch and roll" = flat
+    if not dofs:
+        return (nums[0], nums[1]) if len(nums) == 2 else None
+    if len(nums) != len(dofs):
+        return None                               # e.g. two numbers but only "pitch": ask again
+    signed = [bool(re.match(r'[-+]', x)) for x in re.findall(r'(?<![\w.])[-+]?\d+(?:\.\d+)?', t)]
+    val = dict(zip(dofs, nums))
+    for k, dof in enumerate(dofs):
+        rules = PITCH_SIGN if dof == 'pitch' else ROLL_SIGN
+        for pat, sign in rules:                   # first match wins (ccw is checked before cw)
+            if re.search(pat, t):
+                val[dof] = sign * abs(val[dof])
+                break
+        else:
+            if val[dof] != 0 and not signed[k]:
+                return None                       # "34 deg pitch": which way? ask again
+    return val.get('pitch', 0.0), val.get('roll', 0.0)
+
+
 # ---------------------------------------------------------------- the live tool
 def ankle_motors(cfg, ankle):
     a = cfg['ankles'][ankle]
@@ -341,29 +389,30 @@ class Explorer:
             self.screen()
             self.pending = self.still_pose(0.5)
             if self.pending:
-                self.typing, self.prompt = '', 'foot "pitch roll" in deg (empty = none): '
+                self.typing, self.prompt = '', 'this pose (type anything, e.g. "34 deg toes up", "30 roll ccw"): '
         elif ch == 'm':
             self.typing, self.prompt, self.pending = '', 'note: ', None
 
     def finish_typing(self, text):
-        if self.prompt.startswith('note'):
+        if self.pending is None:            # key m (a plain note), not a pose
             self.note('NOTE ' + text)
             self.events.append('note: ' + text)
             return
-        p = r = None
-        try:
-            parts = text.replace(',', ' ').split()
-            if len(parts) == 2:
-                p, r = float(parts[0]), float(parts[1])
-        except ValueError:
-            self.events.append('could not read "%s": pose marked without angles' % text)
+        # Whatever is typed is saved with the pose, ALWAYS. If the angles can be read from it they
+        # are filled in; if not, the pose is still saved with the note (read it later, fill by hand).
+        self.note('POSE %d %.5f %.5f TEXT %s' % (len(self.marks) + 1, self.pending[0], self.pending[1], text))
+        angles = parse_angles(text) if text.strip() else None
+        p, r = angles if angles else (None, None)
         self.marks.append((self.pending[0], self.pending[1], p, r))
         self.mark_csv.writerow(['%.6f' % self.pending[0], '%.6f' % self.pending[1],
-                                '' if p is None else p, '' if r is None else r])
+                                '' if p is None else p, '' if r is None else r, text])
         self.mark_file.flush()
-        self.events.append('pose %d: motors %.4f / %.4f rad, foot %s'
-                           % (len(self.marks), self.pending[0], self.pending[1],
-                              'pitch %+.1f roll %+.1f' % (p, r) if p is not None else '(no angles)'))
+        if p is not None:
+            self.events.append('pose %d saved: motors %.4f / %.4f rad, read as pitch %+.1f roll %+.1f  <- "%s"'
+                               % (len(self.marks), self.pending[0], self.pending[1], p, r, text))
+        else:
+            self.events.append('pose %d saved: motors %.4f / %.4f rad, note "%s"'
+                               % (len(self.marks), self.pending[0], self.pending[1], text))
 
     def note(self, text):
         with open(os.path.join(self.dir, 'notes.txt'), 'a') as f:
@@ -401,7 +450,7 @@ class Explorer:
         self.sample_csv.writerow(['t', 'label', 'raw_left_rad', 'raw_right_rad'])
         self.mark_file = open(os.path.join(self.dir, 'marks.csv'), 'w', newline='')
         self.mark_csv = csv.writer(self.mark_file)
-        self.mark_csv.writerow(['raw_left_rad', 'raw_right_rad', 'foot_pitch_deg', 'foot_roll_deg'])
+        self.mark_csv.writerow(['raw_left_rad', 'raw_right_rad', 'foot_pitch_deg', 'foot_roll_deg', 'typed'])
         meta = dict(ankle=self.args.ankle, config=self.args.config, signs=list(self.signs),
                     linear=self.lin, motors=[m.name for m in self.motors])
         t0 = time.monotonic()
@@ -438,7 +487,7 @@ def load_session(d):
     marks = []
     with open(os.path.join(d, 'marks.csv')) as f:
         for r in csv.DictReader(f):
-            p, q = r['foot_pitch_deg'].strip(), r['foot_roll_deg'].strip()
+            p, q = (r.get('foot_pitch_deg') or '').strip(), (r.get('foot_roll_deg') or '').strip()
             marks.append((float(r['raw_left_rad']), float(r['raw_right_rad']),
                           float(p) if p else None, float(q) if q else None))
     flat = tuple(meta['flat']) if meta.get('flat') else None
@@ -447,6 +496,14 @@ def load_session(d):
 
 def report(d):
     lines, _ = analyse(*load_session(d))
+    with open(os.path.join(d, 'marks.csv')) as f:
+        rows = list(csv.DictReader(f))
+    if any(r.get('typed') for r in rows):
+        lines.append('\nPOSES AND YOUR NOTES (angles = what the tool read; blank = fill in marks.csv by hand)')
+        for k, r in enumerate(rows, 1):
+            lines.append('  %2d  motors %s / %s   pitch %-6s roll %-6s  "%s"' % (
+                k, r['raw_left_rad'], r['raw_right_rad'], r['foot_pitch_deg'] or '-',
+                r['foot_roll_deg'] or '-', r.get('typed') or ''))
     text = '\n'.join(lines)
     with open(os.path.join(d, 'report.txt'), 'w') as f:
         f.write(text + '\n')
