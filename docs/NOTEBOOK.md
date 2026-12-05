@@ -5,23 +5,22 @@ adds an entry at the end of a session and keeps **What is left** true. Rules: `C
 
 ---
 
-## Next bench session (JP) - 2026-12-03
+## Next bench session (JP): map the ankle
 
-**First: the Pi's power.** It logged 111 under-voltage events since Dec 1 and was still logging
-them on the night of Dec 2. Use the official 27 W (5 V / 5 A) supply, or a 5 V / 5 A DC-DC with
-short, thick wires, separate from the motor supply. `nova_health` shows it live.
-
+Node STOPPED, motor power on, e-stop released (the ankle motors stay limp: the tool only reads).
 ```bash
 cd ~/jp_ws && scripts/check_all.sh && source install/setup.bash
-python3 tools/move.py make-config --leadscrews
-ros2 run nova_control nova_health --print                   # terminal A: health (watch for under-voltage)
-ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/move_policy.yaml
-# the limit-brake test with a target BEYOND the limit (knee only, e-stop in hand, leg free):
-python3 tools/traj_test.py knee -40 40 0.6 --profile linear --past-limit   # PASS = <= 1.5 deg past +0.5
-python3 tools/traj_test.py knee -40 40 0.4 --profile linear --past-limit   # only if 0.6 passed
-dmesg | grep -iE "mcp251|echo_skb|tefif"                    # the kernel CAN bug: note any new lines
+python3 tools/ankle_explore.py
+#  f  foot flat, hold still ~1 s                 -> provisional zeros
+#  1  pitch only: toes up / down to both ends    -> coupling for pitch
+#  2  roll only: each edge up to both ends       -> coupling for roll
+#  3  free: trace the edge of the range in circles
+#  p  hold a pose, type the measured foot angles "pitch roll" in deg (6-10 poses, phone
+#     inclinometer on the sole; note which way you called +) -> the ankle_linear matrix
+#  q  quit -> report.txt
+journalctl -k -b | grep -iE "mcp251|echo_skb|tefif"   # the kernel CAN bug (dmesg needs sudo)
 ```
-Simulator result for comparison: 0.14° past at 0.6 s, 0.29° past at 0.4 s (brake fired).
+Bring back the report. Nothing in the config changes until we read it together.
 
 ---
 
@@ -176,6 +175,54 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
 ---
 
 ## Diary
+
+### 2026-12-04 (Claude; JP on the ankle)
+- **The Pi froze during the ankle session. Cause: `check_bus.py` probed the EMPTY can1.**
+  - 16:02:12: can1 went bus-off 7 times in 1 s.
+  - 16:02:13: the kernel's SPI thread crashed (`spi_set_cs`, trace in `journalctl -b -1 -k`). Both CAN chips share SPI0, so can0 died too: step 3 of check_bus got no answers.
+  - Every CAN program after that hung inside the kernel: `ankle_explore.py` showed nothing and ignored Ctrl+C, and the reboot hung.
+  - **Fixes:** `check_bus.py` now probes only the buses enabled in the config (`--bus can1` on purpose only). Its RESULT no longer says "every motor answers" when they went silent after the scan.
+  - **Rule: never transmit on a port with nothing plugged in.** Suggestion: keep can1 down until the left leg is connected (`sudo ip link set can1 down`).
+  - Note for S7: this is another Pi 5 mcp251xfd/SPI failure, triggered by bus-off storms.
+- **New Pi charger works.** Since the reboot at 14:28, 0 under-voltage events, the `rpi_volt` alarm reads 0, and no CAN CRC errors.
+- **`nova_supervisor`** (task R1, done). It DAMPs the robot when:
+  - `/nova/health` is ERROR for more than 1 s;
+  - `/nova/health` is silent for 2 s;
+  - a configured heartbeat (`std_msgs/Header`, own timeout) stops or never arrives.
+
+  It acts only while stiff, it can only call `damp`, and re-enabling while the problem lasts gets DAMPed again.
+  - Logic tests: `tools/tests/test_supervisor.py` (8).
+  - End to end: `scripts/sim_supervisor.sh`, 8 scenarios against the real controller in the simulator, ALL PASS. It is now part of `check_all.sh --sim` and CI.
+  - Bug found by the sim test: an attribute named `clients` clashes with rclpy's `Node.clients` property.
+  - Not run on the robot yet.
+- **Task guides** in `docs/tasks/`: one file per task (T0, U1-U7, S0-S7, R2-R13), each with why, what to read first, steps, a test without hardware, done-when and pitfalls. `docs/TASKS.md` links them.
+- JP is mapping the ankle with `tools/ankle_explore.py` (foot angles from a phone inclinometer).
+
+### 2026-12-03 (JP on the bench, Claude)
+- **Knee limit-brake test passed on the real leg** (`traj_20261203-085615`, `-085644`). The target was 40°, which is 39.5° beyond the +0.5° limit.
+
+  | trajectory time | peak speed | furthest past the limit |
+  |---|---|---|
+  | 0.6 s | 135°/s | 0.27° |
+  | 0.4 s | 178°/s | 0.47° |
+
+  No brake warning and no fault. This closes A4: the brake follows the running cap and is proven on hardware.
+- `nova_health` on the robot showed **under-voltage live** ("UNDER-VOLTAGE now"). JP has ordered proper Pi power cables.
+- JP: the hardware e-stop cuts motor power **independently of the Pi**, and the Pi has its own supply. JP is building a physical zeroing tool, so zeros will no longer be eyeballed.
+- `nova_health` fixes:
+  - The first reading said "100 Hz", because it divided half a second of messages by one second.
+  - The console now prints only when the verdict changes, or every 10 s.
+  - An under-voltage WARN now clears 10 min after the last event.
+- **New `tools/ankle_explore.py`** (read-only, motors limp): JP moves the foot by hand and it records both encoders. The report gives:
+  - provisional zeros;
+  - motor ranges;
+  - pitch/roll coupling vs the config's signs;
+  - the `ankle_linear` matrix fitted from poses with measured foot angles;
+  - the foot workspace.
+
+  It was tested with a synthetic ankle of known geometry (8 tests). Claude did NOT run it on the robot.
+- Kernel log, read-only: **381 under-voltage events this boot** (111 by the night before). It also shows SPI `CRC read error ... retrying` on can0 (Dec 2, 23:33) and can1 (Dec 3, 01:00). The driver retried and recovered. This is a typical symptom of a sagging 5 V rail and should go away with the new cables. No new tefif/echo_skb lines since Dec 2, 17:48.
+- `dmesg` needs root on this Pi: use `sudo dmesg | grep -iE "mcp251|echo_skb|tefif"` or `journalctl -k | grep ...`.
 
 ### 2026-12-02 night (Claude, JP asleep): manual, health monitor, research
 - **`docs/MANUAL.md`**: the handbook. Part I explains every part (computers, leg, motors, loop,

@@ -107,7 +107,8 @@ Topics and services are relative to the instance namespace `<ns>` (`/nova` lower
 | add a sensor (IMU, foot contacts) | a new package publishing `<ns>/observations` with `source: sensors` (the fields `imu`, `contacts` exist). Never touches the controller. |
 | run a policy | subscribe `<ns>/observations`, publish `<ns>/actions` at 50 Hz (every joint). Later: in-process thread on its own core. |
 | add a bench tool | use `tools/nova_link.py` (connection, config guards, recording, safe shutdown); add pure-function tests in `tools/tests/`. |
-| watch something new (health) | a pure check function in `src/nova_control/scripts/nova_health` + a test in `tools/tests/test_health.py`. It reports; only the controller (or a supervisor that can only DAMP, task R1) acts. |
+| watch something new (health) | a pure check function in `src/nova_control/scripts/nova_health` + a test in `tools/tests/test_health.py`. It reports; only the controller or `nova_supervisor` (which can only DAMP) acts. |
+| stop the robot when a partner dies | publish a `std_msgs/Header` heartbeat and add `'/topic:timeout'` to the supervisor's `heartbeats`. |
 | add a safety rule | `Controller::safetyChecks()` in `controller.cpp` + a unit test in `test_controller.cpp` + JP review. |
 | change behaviour of the controller | test first (`test/test_controller.cpp`, simulated motors), then `scripts/check_all.sh --sim`, then the bench (weak first). |
 
@@ -118,5 +119,5 @@ Topics and services are relative to the instance namespace `<ns>` (`/nova` lower
   delay; link watchdog -> safe stand.
 * IMUs (BNO085 on SPI1 + ICM-20948 on I2C1) and foot contacts straight into the lower-body Pi.
 * systemd watchdog, session logging to the SSD, ros2_control front-end when the arms need
-  MoveIt. Health monitor: done (`nova_health`); a supervisor that DAMPs on bad health, fall
-  detection and an "OK to run" e-stop are tasks R1-R4.
+  MoveIt. Health monitor (`nova_health`) and supervisor (`nova_supervisor`, DAMPs on bad health or a
+  lost heartbeat): done. Fall detection and the operator "OK to run" station are tasks R2-R3.

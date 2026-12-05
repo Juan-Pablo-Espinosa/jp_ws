@@ -130,6 +130,15 @@ only joint we deliberately drive past a limit in a test (the limit-brake test, �
 the simulator (about 0.96 rad of pitch in total, shared with roll), so the config limits it to
 ±0.30 / ±0.20 rad until it is measured. Its PD must run in joint space as torque (task J3).
 
+**Mapping the ankle (`tools/ankle_explore.py`).** Run it with the node stopped and the motors limp. Move the foot by hand through everything it can do, and it records both encoders. Its report gives:
+- provisional zeros (foot flat);
+- each motor's range;
+- how the motors couple for pitch and for roll, checked against the config's signs;
+- the motor-per-foot-angle matrix (`ankle_linear`), fitted from poses where you type the measured foot angle;
+- the foot's workspace.
+
+It changes nothing: you copy the numbers into the config yourself.
+
 ## 3. The motors: RobStride in MIT mode
 
 Every joint motor is a RobStride quasi-direct-drive actuator (motor + small planetary gearbox,
@@ -245,6 +254,7 @@ From the outermost (hardware) to the innermost. **Each has a test or a tool guar
 | leadscrew guards | overloaded / jammed / out of travel / unhomed | slow down / hold / fault / refuse to move | §9 |
 | black box | any fault | last 4 s + 1 s after, every joint + motor → CSV | `state/blackbox/` |
 | health monitor | anything unhealthy anywhere | one robot-wide ERROR on `/nova/health` (reports, never commands) | §12 |
+| supervisor | health ERROR > 1 s, health silent, a heartbeat silent (operator, Jetson…) | DAMP (its only power); blocks re-enabling while it lasts | §12 |
 | bench tool guards | unsafe config (full strength, stale, steps on the policy level) | the tool refuses to run | `tools/` |
 
 ## 7. Configuration files
@@ -336,8 +346,16 @@ the knee test:
 ```bash
 python3 tools/traj_test.py knee -40 40 0.6 --profile linear --past-limit   # policy level
 ```
-Simulator: PASS at 131°/s (0.14° past the limit) and at 191°/s (0.29°, brake fired). PASS
-needs ≤ 1.5° past the limit. `--past-limit` is allowed only for the knee.
+PASS needs ≤ 1.5° past the limit. `--past-limit` is allowed only for the knee.
+
+| run | peak speed | furthest past the +0.5° limit | verdict |
+|---|---|---|---|
+| simulator, 0.6 s | 131°/s | 0.14° | PASS |
+| simulator, 0.4 s | 191°/s | 0.29° | PASS |
+| **real knee, 0.6 s (2026-12-03)** | 135°/s | **0.27°** | **PASS** |
+| **real knee, 0.4 s (2026-12-03)** | 178°/s | **0.47°** | **PASS** |
+
+A target 39.5° beyond the limit, at policy speed, and the knee stopped within half a degree.
 
 ## 11. CAN and the CAN watchdog
 
@@ -389,6 +407,31 @@ Outputs:
 
 **Rule for anything that starts motion** (a policy, the Jetson, a UI): read `/nova/health`, and refuse to start or stop asking when it is ERROR or missing.
 
+### The supervisor: acting on health and heartbeats
+
+`nova_supervisor` (one per Pi) is the part that **acts**, and it can do exactly one thing: call `<ns>/control/damp`. It never enables, arms or moves anything; a unit test checks that the only service it knows is `damp`.
+
+```bash
+ros2 run nova_control nova_supervisor                                   # health only
+ros2 run nova_control nova_supervisor --ros-args \
+    -p heartbeats:="['/operator/ok:0.3', '/jetson/heartbeat:0.5']"      # + heartbeats (std_msgs/Header)
+ros2 topic echo /nova/supervisor                                        # its verdict + every input's age
+```
+
+| it DAMPs the robot when... | default |
+|---|---|
+| `/nova/health` is ERROR for longer than `health_error_s` | 1.0 s |
+| `/nova/health` is silent for `health_timeout_s` (the monitor died) | 2.0 s |
+| a heartbeat is silent longer than its own timeout, or never arrived | per topic |
+
+- **When it acts.** Only while an instance is stiff (SOFT_START, STANDBY, ACTIVE). In DISABLED or DAMP there is nothing to stop.
+- **Startup grace.** For `startup_grace_s` (3 s) after it starts, missing inputs are tolerated.
+- **After a trip,** the operator re-enables as usual. If the problem is still there, the soft start is DAMPed again at once, so **you cannot run while it lasts**.
+- **Heartbeats** are any `std_msgs/Header` topic. A heartbeat that stops is the safe way to build a software e-stop: the operator station sends "OK to run" while a button is held (task R3).
+- **Its own heartbeat** is `/nova/supervisor` (2 Hz).
+- **Where its checks stop.** The fast checks stay in the 200 Hz controller (action watchdog, faults, limits, fall detection later). The supervisor adds the slow, robot-wide ones.
+- **How it was tested.** `tools/tests/test_supervisor.py` (logic) and `scripts/sim_supervisor.sh`, which drives 8 scenarios against the real controller in the simulator. Both run in `check_all.sh --sim` and CI.
+
 > **2026-12-02 finding:** the lower-body Pi logged **111 under-voltage events** since boot
 > (Dec 1), still happening that night. Fix the Pi's power: the official 27 W (5 V / 5 A) supply,
 > or a 5 V / 5 A DC-DC from the robot battery, with short thick wires. Under-voltage on a Pi
@@ -438,7 +481,7 @@ gains, so changing gains means retraining (§22).
 - Raspberry Pi 5 (8 GB), active cooler, 64 GB+ SD card (or the 2 TB USB-C SSD for logs).
 - PiCAN FD Duo ISO HAT (2 × MCP2518FD, isolated), 40 MHz oscillator.
 - **Pi power: 5 V / 5 A** (official 27 W supply, or a 5 V / 5 A DC-DC from the battery). **Separate from the motor supply.**
-- Motor supply **[JP: fill in voltage / current, fuse]**, through the **hardware e-stop** (a mushroom button that cuts motor power, **[JP: fill in wiring]**).
+- Motor supply **[JP: fill in voltage / current, fuse]**, through the **hardware e-stop**. The e-stop cuts motor power and is **independent of the Pi** (confirmed by JP, 2026-12-03). The Pi has its own power source.
 - CAN cables (twisted pair CAN-H/CAN-L + GND), **120 Ω termination at both ends** of each bus (the PiCAN has a jumper for its end; the last motor or a terminator plug at the other end **[JP: confirm]**).
 
 **Step 1: OS.** Raspberry Pi Imager → Ubuntu Server 24.04 LTS 64-bit. Set hostname, user and SSH.
@@ -545,6 +588,7 @@ Write down the report paths and add a line to `docs/NOTEBOOK.md`.
 |---|---|
 | hardware e-stop pressed | node goes DISABLED and stays. Release, check the leg, `enable` again (soft start) |
 | CAN dead after an e-stop, `ip link set down` hangs | reboot the Pi (driver bug) |
+| every CAN program hangs, Ctrl+C does nothing, tools print nothing | the SPI/CAN driver crashed. Check `journalctl -k -b \| tail -30` for `bus-off` storms and an `spi` kernel trace, then reboot. Known trigger: transmitting on a port with **nothing plugged in** (2026-12-04, check_bus on the empty can1). Keep unused ports down: `sudo ip link set can1 down` |
 | the leg hit something | black box + photo + notebook line; re-run `bench_check` on weak before anything else |
 
 ## 18. Bringing up a new joint or a new limb

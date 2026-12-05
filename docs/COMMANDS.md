@@ -185,8 +185,10 @@ Hold SPACE to move, release = stop. Stops by itself on contact. For measuring ra
 | command | what |
 |---|---|
 | `python3 tools/read_leg.py` | live table of motor positions (raw deg), state, temp. `m` = note, `z` = reset min/max, `q` = quit. `--once`, `--leg right\|left\|both`, `--pure-read`. **Node must be stopped** (one program per bus) |
-| `python3 tools/check_bus.py` | which ids answer on which bus, how reliably; asks you to cycle power. `--skip-power`, `--bus can0`, `--expect right` |
+| `python3 tools/check_bus.py` | which ids answer on which bus, how reliably; asks you to cycle power. Checks only the buses **enabled in the config** (today can0). `--skip-power`, `--bus can1` (on purpose only), `--expect right`. **Never probe a port with nothing plugged in**: on 2026-12-04 that crashed the CAN driver (MANUAL §17) |
 | `ros2 run nova_control novactl status` | node's view (node running) |
+| `python3 tools/ankle_explore.py` | **map the ankle by hand** (motors limp, node stopped): `f` flat, `1` pitch-only sweep, `2` roll-only sweep, `3` free sweep, `p` mark a pose + type the foot angles, `q` quit → report with provisional zeros, motor ranges, coupling vs the config, fitted `ankle_linear`, foot workspace. `--ankle left_ankle`; `ankle_explore.py analyze <dir>` redoes the report |
+| `ros2 run nova_control nova_supervisor` | **supervisor**: DAMPs the robot when `/nova/health` is ERROR > 1 s or silent, or a heartbeat stops. Heartbeats: `--ros-args -p heartbeats:="['/operator/ok:0.3']"`. Status on `/nova/supervisor`. Can only call `damp`. MANUAL §12 |
 | `ros2 run nova_control nova_health --print` | **robot health** (heartbeat): every control node, motors, sensors, Pi temperature, under-voltage, disk, CAN watchdog. Publishes `/nova/health` (2 Hz) + `/diagnostics`. Never commands anything. Both bodies: `--ros-args -p instances:="['/nova','/nova/upper']"`; with the IMU node: `-p expect_sensors:=true`. MANUAL §12 |
 | `ros2 topic echo /nova/health` | the one-line robot verdict (OK / WARN / ERROR + worst problems) |
 

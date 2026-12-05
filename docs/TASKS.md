@@ -1,10 +1,11 @@
-# Tasks (updated 2026-12-02): ready to become GitHub issues
+# Tasks (updated 2026-12-04): ready to become GitHub issues
 
 Split so people can work **in parallel without blocking each other**: each stream lives mostly in
 its own files / package / limb. JP decides the final assignment; suggestions below follow the
 plan: JP = RL + lower body; Abby + Paige (seniors) = upper body on its own Pi (the library is
 shared, the limb is theirs); Skye = sensors + reliability (useful to both halves, self-contained).
 
+**Every task has a step-by-step guide in [`docs/tasks/`](tasks/README.md)**: give people that link.
 Every task: branch -> tests -> `scripts/check_all.sh --sim` -> pull request (`CONTRIBUTING.md`).
 Difficulty: ● small · ●● medium · ●●● large. Area colours as in CONTRIBUTING (🔴 safety core needs JP).
 
@@ -89,26 +90,28 @@ Difficulty: ● small · ●● medium · ●●● large. Area colours as in CO
 - **J2 ●●● Policy runtime on the Pi**: ONNX runtime, observation builder that matches the sim
   exactly (unit-tested against recorded sim observations), policy thread on its own core,
   benchmark with a dummy model of the right size.
-- **J3 ●●● Ankle** 🔴: linkage ratios from CAD, torque-mode PD in joint space, limit brake for
-  the ankle joints (today: revolute only), enable motors 15/16.
+- **J3 ●●● Ankle** 🔴, in steps:
+  (a) `tools/ankle_explore.py` by hand: provisional zeros, motor ranges, coupling signs (ready
+  2026-12-03); (b) foot angle per motor angle: mark 6-10 poses with measured foot angles → fitted
+  `ankle_linear`. If the fit error is > 2°, use `model: linkage` with CAD numbers; (c) widen the
+  ankle limits from the measured workspace; (d) torque-mode PD in joint space + limit brake for
+  the ankle; (e) enable 15/16, weak first.
 - **J4 ●● Left leg bring-up** (same as the right leg; leadscrew directions unverified).
 - **J5 ●●● Training side**: actuator model with the measured friction (incl. the knee's
   stiction), noise, latency randomization, arm state as an input of the leg policy.
 
 ## R. Reliability (from the 2026-12-02 research, `docs/research/reports/`) - anyone
 Small, separate pieces on top of the core. 🟢 = new script/package, 🔴 = core, JP reviews.
-- **R1 ●● Supervisor** 🟢: reads `/nova/health` (both Pis) and the Jetson heartbeat; when the
-  policy or the Jetson goes silent or health is ERROR, it calls `/nova/control/damp`. It may only
-  ever command DAMP / e-stop, never motion. *Done when* tested in the simulator by killing each
-  input.
+- **R1 ✓ Supervisor** (done 2026-12-04): `nova_supervisor` DAMPs on health ERROR / silence and on
+  lost heartbeats; it can only call `damp`. Tested in the simulator (`scripts/sim_supervisor.sh`).
 - **R2 ●● Fall detection** 🔴: in the 200 Hz loop, base tilt > 60° (or gravity's upright component
   < 0.7) for N ticks -> latched DAMP (needs S1's IMU). *Done when* unit-tested with a fake IMU and
   shown in the simulator.
 - **R3 ●● Software e-stop as "OK to run"** 🔴: today `/nova/estop` is a latch you publish to;
   make the operator station send a periodic OK and DAMP when it stops (wireless e-stop pattern).
-- **R4 ●● Hardware e-stop design** (with JP): what it cuts (motor power through a contactor),
-  where the buttons are, a wireless option, the stop ladder (DAMP first, power cut second).
-  *Done when* a wiring diagram is in MANUAL §15.
+- **R4 ● Hardware e-stop documentation**: the e-stop already cuts motor power independently of the
+  Pi (JP, 2026-12-03). Left: a wiring diagram in MANUAL §15, a second button / wireless option
+  for walking tests, and the stop ladder (software DAMP first, power cut as the last resort).
 - **R5 ●● Real-time kernel trial**: `sudo pro enable realtime-kernel --variant=raspi` (Ubuntu Pro,
   free personal), `isolcpus=2,3`, governor `performance`, IRQ affinity, then `cyclictest` and the
   node's own wake-up lateness, before/after. *Done when* the numbers are in NOTEBOOK.

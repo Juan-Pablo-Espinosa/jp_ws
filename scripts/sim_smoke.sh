@@ -9,7 +9,8 @@
 # (no `set -u`: the ROS setup scripts use unset variables)
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 source /opt/ros/jazzy/setup.bash
-source "$REPO/install/setup.bash"
+INSTALL="${NOVA_INSTALL:-$REPO/install}"
+source "$INSTALL/setup.bash"
 export ROS_DOMAIN_ID="${NOVA_SMOKE_DOMAIN:-78}" ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 TMP="$(mktemp -d /tmp/nova_smoke.XXXXXX)"
 export NOVA_STATE="$TMP/state" NOVA_READINGS="$TMP/readings"
@@ -20,7 +21,7 @@ SIM_PID=""
 
 start_sim() {   # config namespace
   # the node itself (not `ros2 launch`): $! is then the simulator, so stop_sim really stops it
-  "$REPO/install/nova_sim/lib/nova_sim/nova_sim_node" --ros-args -r __node:=control -r __ns:="$2" \
+  "$INSTALL/nova_sim/lib/nova_sim/nova_sim_node" --ros-args -r __node:=control -r __ns:="$2" \
       -p config_file:="$1" > "$TMP/sim_$3.log" 2>&1 &
   SIM_PID=$!
   sleep 6

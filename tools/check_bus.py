@@ -6,7 +6,10 @@
 
 Sends ONLY two kinds of query, enforced in Bus.send (no stop, enable, MIT, write, set-zero):
   type 0  "who are you?"      type 17 "read parameter mechPos"
-Both CAN ports are checked, so a leg plugged into the other port is found too.
+Only the buses ENABLED in the config are checked (NOVA_CONFIG, default nova_robot.yaml). Add
+--bus can1 to check another port on purpose. Do not probe a port with nothing plugged in: on
+2026-12-04 a scan of the empty can1 went bus-off 7 times in a second and crashed the Pi 5's SPI
+driver (both CAN chips share it), which froze every CAN program until a reboot.
 """
 import argparse
 import datetime
@@ -26,6 +29,7 @@ FRAME = struct.Struct('=IB3x8s')
 NAMES = {1: 'hip pitch', 2: 'hip roll', 3: 'hip yaw', 4: 'upper prismatic', 5: 'knee',
          6: 'lower prismatic', 7: 'ankle motor left', 8: 'ankle motor right'}
 LEG = {'left': range(1, 9), 'right': range(9, 17)}
+CONFIG = os.path.expanduser(os.environ.get('NOVA_CONFIG', '~/jp_ws/src/nova_control/config/nova_robot.yaml'))
 OUT = os.path.join(os.path.expanduser(os.environ.get('NOVA_STATE', '~/jp_ws/state')), 'readings')
 
 
@@ -152,6 +156,17 @@ def reliability(b, ids, n=100):
     return good, pos
 
 
+def enabled_buses(path):
+    """Interfaces of the buses with `enabled: true` in the config (never an unplugged one)."""
+    import yaml
+    with open(path) as f:
+        cfg = yaml.safe_load(f)
+    out = [b['interface'] for b in cfg.get('buses', {}).values() if b.get('enabled', True)]
+    if not out:
+        sys.exit('no enabled bus in %s (use --bus can0)' % path)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--skip-power', action='store_true')
@@ -160,7 +175,7 @@ def main():
     a = ap.parse_args()
     expect = sorted(set(LEG['left']) | set(LEG['right'])) if a.expect == 'both' else list(LEG[a.expect])
     buses = []
-    for i in a.bus or ['can0', 'can1']:
+    for i in a.bus or enabled_buses(CONFIG):
         try:
             buses.append(Bus(i))
         except OSError as e:
@@ -201,10 +216,16 @@ def main():
 
     say('\nRESULT')
     missing = [i for i in expect if i not in total and i not in where]
+    lost = [i for i in expect if i in where and i not in total]   # answered the scan, then went silent
     flaky = [i for i in expect if 0 < total.get(i, 0) < 98]
     others = [i for i in where if i not in expect]
-    if not missing and not flaky:
+    if not missing and not flaky and not lost:
         say('  every expected motor answers.')
+    if lost:
+        say('  STOPPED ANSWERING after the scan: ' + ', '.join(name(i) for i in lost))
+        say('  -> the bus or the CAN driver may have failed during the test. Look at')
+        say('     journalctl -k -b | tail -30   (bus-off? a kernel trace with spi?). If CAN programs hang,')
+        say('     reboot the Pi.')
     if flaky:
         say('  UNRELIABLE (bad contact / termination): ' + ', '.join(name(i) for i in flaky))
     if missing:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run EVERYTHING that can be checked without the robot. Do this before every pull request.
 #   scripts/check_all.sh          build + C++ tests + Python tool tests + course solutions (~3 min)
-#   scripts/check_all.sh --sim    ... + the simulator end-to-end smoke test (~3 min more)
+#   scripts/check_all.sh --sim    ... + the simulator end-to-end smoke test and supervisor scenarios (~4 min more)
 # Never touches CAN or ~/jp_ws/state. Exit code 0 = all good.
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO" || exit 1
@@ -36,6 +36,8 @@ done
 if [ "${1:-}" = "--sim" ]; then
   step "Simulator end-to-end smoke test"
   "$REPO/scripts/sim_smoke.sh" || FAILS+=("sim smoke")
+  step "Simulator: supervisor scenarios"
+  "$REPO/scripts/sim_supervisor.sh" || FAILS+=("sim supervisor")
 fi
 
 echo

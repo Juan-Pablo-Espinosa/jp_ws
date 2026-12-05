@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""nova_supervisor: puts the robot in DAMP when something it depends on goes bad (one per Pi).
+
+It watches:
+  * /nova/health      the robot-wide verdict from nova_health. ERROR for `health_error_s`
+                      -> trip. No health message for `health_timeout_s` (the monitor died)
+                      -> trip (when `require_health` is true, the default).
+  * heartbeats        any number of topics (std_msgs/Header), each with its own timeout: the
+                      Jetson, the operator station ("OK to run": the software e-stop that has
+                      to keep saying yes), the other Pi... A heartbeat that was never received
+                      blocks too: a robot can't be stiff while a required partner is absent.
+  * <ns>/observations the controller mode of each instance it guards.
+
+A TRIP calls <ns>/control/damp on every guarded instance. That is ALL it can do: it never
+enables, arms or moves anything (a test checks the source for other service names). It only
+acts while an instance is stiff (SOFT_START, STANDBY, ACTIVE); in DISABLED / DAMP there is
+nothing to stop. After a trip it waits for the operator: re-enabling while the problem is
+still there trips again at once (soft start -> DAMP), so you cannot run while it persists.
+
+The fast checks stay in the 200 Hz controller (action watchdog, faults, limits, fall detection
+later). The supervisor adds the slow, robot-wide ones that a single node cannot see.
+
+    ros2 run nova_control nova_supervisor
+    ros2 run nova_control nova_supervisor --ros-args \
+        -p heartbeats:="['/jetson/heartbeat:0.5', '/operator/ok:0.3']" \
+        -p instances:="['/nova']"
+    # a heartbeat from the shell (test):
+    ros2 topic pub -r 10 /operator/ok std_msgs/msg/Header "{frame_id: operator}"
+
+Publishes /nova/supervisor (diagnostic_msgs/DiagnosticStatus, 2 Hz): OK "watching ..." or
+ERROR "TRIPPED: <reason>", plus every input's age. Its arrival is its own heartbeat.
+"""
+import sys
+import time
+
+OK, WARN, ERROR = 0, 1, 2
+STIFF_MODES = ('SOFT_START', 'STANDBY', 'ACTIVE')
+DAMP_SERVICE = 'control/damp'     # the ONLY service this node may call
+
+
+# ----------------------------------------------------------------------------- pure logic (tested)
+def parse_heartbeats(items):
+    """['/topic:0.5', ...] -> [(topic, timeout_s)]. Raises ValueError on a bad entry."""
+    out = []
+    for it in items:
+        if not it:
+            continue
+        topic, sep, t = it.rpartition(':')
+        if not sep or not topic.startswith('/'):
+            raise ValueError('heartbeat "%s": use "/topic:timeout_s"' % it)
+        timeout = float(t)
+        if not 0.05 <= timeout <= 10.0:
+            raise ValueError('heartbeat "%s": timeout must be 0.05..10 s' % it)
+        out.append((topic, timeout))
+    return out
+
+
+def problems(now, start, health, hb_last, heartbeats, cfg):
+    """Everything that is wrong right now (each would trip once it has lasted long enough).
+
+    health: None or (receive_time, level, message, error_since or None)
+    hb_last: {topic: last receive time or None}
+    cfg: dict(require_health, health_timeout_s, health_error_s, startup_grace_s)
+    -> list of reasons (strings). Empty = all good."""
+    out = []
+    grace = now - start < cfg['startup_grace_s']
+    if cfg['require_health']:
+        if health is None:
+            if not grace:
+                out.append('no /nova/health received (is nova_health running?)')
+        else:
+            t, level, msg, err_since = health
+            if now - t > cfg['health_timeout_s']:
+                out.append('/nova/health silent for %.1f s (nova_health dead?)' % (now - t))
+            elif level >= ERROR and err_since is not None and now - err_since >= cfg['health_error_s']:
+                out.append('health ERROR: %s' % msg)
+    for topic, timeout in heartbeats:
+        t = hb_last.get(topic)
+        if t is None:
+            if not grace:
+                out.append('heartbeat %s never received' % topic)
+        elif now - t > timeout:
+            out.append('heartbeat %s silent for %.2f s (limit %.2f)' % (topic, now - t, timeout))
+    return out
+
+
+RESEND_S = 1.0   # still stiff this long after a DAMP request (call lost?) -> ask again
+
+
+def should_damp(now, modes, reasons, sent):
+    """modes: {ns: mode string or None}; sent: {ns: time DAMP was last requested}.
+    Returns the instances to send DAMP to now: stiff ones, when there is a reason, not asked in
+    the last RESEND_S."""
+    if not reasons:
+        return []
+    return [ns for ns, m in modes.items()
+            if m in STIFF_MODES and (ns not in sent or now - sent[ns] >= RESEND_S)]
+
+
+# ----------------------------------------------------------------------------- ROS node
+def main():
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
+    from std_msgs.msg import Header
+    from std_srvs.srv import Trigger
+    from nova_msgs.msg import Observation
+
+    class Supervisor(Node):
+        def __init__(self, print_events):
+            super().__init__('nova_supervisor')
+            self.instances = list(self.declare_parameter('instances', ['/nova']).value)
+            self.heartbeats = parse_heartbeats(list(self.declare_parameter('heartbeats', ['']).value))
+            self.cfg = dict(
+                require_health=bool(self.declare_parameter('require_health', True).value),
+                health_timeout_s=float(self.declare_parameter('health_timeout_s', 2.0).value),
+                health_error_s=float(self.declare_parameter('health_error_s', 1.0).value),
+                startup_grace_s=float(self.declare_parameter('startup_grace_s', 3.0).value))
+            self.print_events = print_events
+            self.start = time.monotonic()
+            self.health = None
+            self.hb_last = {t: None for t, _ in self.heartbeats}
+            self.modes = {ns: None for ns in self.instances}
+            self.sent = {}             # ns -> when DAMP was last requested (this stiff period)
+            self.trip_reason = None
+            self.damp_clients = {}
+            qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
+            for ns in self.instances:
+                p = ns.rstrip('/')
+                self.create_subscription(Observation, p + '/observations',
+                                         lambda m, ns=ns: self.on_obs(ns, m), qos)
+                self.damp_clients[ns] = self.create_client(Trigger, p + '/' + DAMP_SERVICE)
+            self.create_subscription(DiagnosticStatus, '/nova/health', self.on_health, 10)
+            for topic, _ in self.heartbeats:
+                self.create_subscription(Header, topic, lambda m, t=topic: self.on_hb(t), qos)
+            self.pub = self.create_publisher(DiagnosticStatus, '/nova/supervisor', 10)
+            self.KeyValue, self.DiagnosticStatus, self.Trigger = KeyValue, DiagnosticStatus, Trigger
+            self.create_timer(0.05, self.tick)
+            self.create_timer(0.5, self.publish)
+            self.event('watching %s; health %s; heartbeats: %s' % (
+                ', '.join(self.instances), 'required' if self.cfg['require_health'] else 'not required',
+                ', '.join('%s (%.2f s)' % h for h in self.heartbeats) or 'none'))
+
+        def event(self, text):
+            self.get_logger().info(text)
+
+        def on_obs(self, ns, m):
+            if m.source != 'motors':
+                return
+            if m.controller_mode != self.modes[ns]:
+                if m.controller_mode not in STIFF_MODES:
+                    self.sent.pop(ns, None)     # the stiff period ended: the next one is new
+                self.modes[ns] = m.controller_mode
+
+        def on_health(self, m):
+            now = time.monotonic()
+            level = m.level[0] if isinstance(m.level, (bytes, bytearray)) else int(m.level)
+            err_since = None
+            if level >= ERROR:
+                err_since = self.health[3] if self.health and self.health[3] is not None else now
+            self.health = (now, level, m.message, err_since)
+
+        def on_hb(self, topic):
+            self.hb_last[topic] = time.monotonic()
+
+        def tick(self):
+            now = time.monotonic()
+            reasons = problems(now, self.start, self.health, self.hb_last, self.heartbeats, self.cfg)
+            for ns in should_damp(now, self.modes, reasons, self.sent):
+                cl = self.damp_clients[ns]
+                if not cl.service_is_ready():
+                    self.get_logger().error('want DAMP on %s (%s) but its damp service is not '
+                                            'available' % (ns, reasons[0]))
+                    continue
+                cl.call_async(self.Trigger.Request())
+                self.sent[ns] = now
+                self.trip_reason = reasons[0]
+                self.get_logger().error('TRIP -> DAMP %s: %s' % (ns, '; '.join(reasons)))
+            self.reasons = reasons
+
+        def publish(self):
+            now = time.monotonic()
+            reasons = getattr(self, 'reasons', [])
+            if reasons:
+                lv, msg = ERROR, 'BLOCKING: ' + reasons[0]
+            else:
+                lv, msg = OK, 'watching'
+            if self.trip_reason and any(self.modes[ns] == 'DAMP' for ns in self.instances):
+                msg += ' | last trip: ' + self.trip_reason
+            st = self.DiagnosticStatus(level=bytes([lv]), name='nova_supervisor', message=msg,
+                                       hardware_id='nova')
+            vals = [self.KeyValue(key='mode ' + ns, value=str(self.modes[ns])) for ns in self.instances]
+            if self.health:
+                vals.append(self.KeyValue(key='health age s', value='%.2f' % (now - self.health[0])))
+            for topic, _ in self.heartbeats:
+                t = self.hb_last[topic]
+                vals.append(self.KeyValue(key=topic, value='never' if t is None else '%.2f s ago' % (now - t)))
+            st.values = vals
+            self.pub.publish(st)
+
+    rclpy.init(args=sys.argv)
+    try:
+        node = Supervisor('--print' in sys.argv)
+    except ValueError as e:
+        print('nova_supervisor: %s' % e, file=sys.stderr)
+        rclpy.shutdown()
+        sys.exit(2)
+    from rclpy.executors import ExternalShutdownException
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

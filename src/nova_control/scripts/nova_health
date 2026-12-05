@@ -40,6 +40,7 @@ SENSOR_RATE_WARN_HZ = 150.0
 CPU_TEMP_WARN_C, CPU_TEMP_ERROR_C = 75.0, 82.0   # the Pi 5 throttles at 85
 DISK_WARN_GB = 2.0
 LATE_WARN_US = 1000       # control-loop wake-up late by more than 1 ms (a 5 ms period)
+UV_MEMORY_S = 600.0       # an under-voltage event keeps the WARN for 10 min
 
 
 
@@ -113,7 +114,7 @@ def check_system(cpu_temp_c, undervolt_now, undervolt_events, free_gb, load1, nc
     if undervolt_now:
         out.append((ERROR, 'Pi UNDER-VOLTAGE now: fix the 5 V / 5 A supply (brown-out = CAN/SD errors, resets)'))
     elif undervolt_events:
-        out.append((WARN, 'Pi had %d under-voltage event(s) since the monitor started' % undervolt_events))
+        out.append((WARN, 'Pi had %d under-voltage event(s) in the last 10 min' % undervolt_events))
     if free_gb is not None and free_gb < DISK_WARN_GB:
         out.append((WARN, 'only %.1f GB free disk' % free_gb))
     if load1 is not None and ncpu and load1 > 0.9 * ncpu:
@@ -204,7 +205,8 @@ def main():
             self.diag_pub = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
             self.create_timer(0.5, self.tick)
             self.last_print = 0.0
-            self.uv_prev, self.uv_events = False, 0
+            self.uv_prev, self.uv_events, self.uv_times = False, 0, []
+            self.last_msg = None
             self.KeyValue, self.DiagnosticStatus, self.DiagnosticArray = KeyValue, DiagnosticStatus, DiagnosticArray
             self.get_logger().info('nova_health watching %s%s' % (', '.join(self.instances),
                                                                   ' + sensors' if self.expect_sensors else ''))
@@ -214,10 +216,12 @@ def main():
             st = self.inst[ns]
             if m.source == 'sensors':
                 st['s_last'] = now
+                st.setdefault('s_first', now)
                 st['s_times'].append(now)
                 st['imu_valid'] = m.imu_valid
                 return
             st['last'] = now
+            st.setdefault('first', now)
             st['times'].append(now)
             st['obs'] = dict(mode=m.controller_mode, last_event=m.last_event,
                              motors=[dict(name=x.name, online=x.online, enabled=x.enabled,
@@ -236,10 +240,13 @@ def main():
                         self.inst[ns]['bus'][s.name] = bus_problems_from_status(s.name, s.level, s.message)
 
         @staticmethod
-        def rate(times, now):
+        def rate(times, now, first):
+            """Messages per second over the last second (or since the first message, if newer:
+            the first reading after start-up used to say 100 Hz for a 200 Hz node)."""
             while times and now - times[0] > 1.0:
                 times.pop(0)
-            return float(len(times))
+            window = 1.0 if first is None else min(1.0, max(0.25, now - first))
+            return len(times) / window
 
         def tick(self):
             now = time.monotonic()
@@ -248,11 +255,11 @@ def main():
                 diag = dict(st['diag'] or {})
                 diag['bus_problems'] = [b for v in st['bus'].values() for b in v]
                 comps.append(('instance ' + ns, check_instance(
-                    ns, now, st['last'], self.rate(st['times'], now), st['obs'], diag,
+                    ns, now, st['last'], self.rate(st['times'], now, st.get('first')), st['obs'], diag,
                     self.temp_warn, self.temp_fault)))
                 if self.expect_sensors:
                     comps.append(('sensors ' + ns, check_sensors(
-                        ns, now, st['s_last'], self.rate(st['s_times'], now), st['imu_valid'])))
+                        ns, now, st['s_last'], self.rate(st['s_times'], now, st.get('s_first')), st['imu_valid'])))
             try:
                 free = shutil.disk_usage(self.state_dir if os.path.isdir(self.state_dir) else '/').free / 1e9
             except OSError:
@@ -260,9 +267,11 @@ def main():
             uv = read_undervoltage()
             if uv and not self.uv_prev:
                 self.uv_events += 1
-                self.get_logger().warn('Pi under-voltage (event %d)' % self.uv_events)
+                self.uv_times.append(now)
+                self.get_logger().warn('Pi under-voltage (event %d since start)' % self.uv_events)
             self.uv_prev = bool(uv)
-            comps.append(('system', check_system(read_cpu_temp(), uv, self.uv_events, free, os.getloadavg()[0],
+            self.uv_times = [t for t in self.uv_times if now - t < UV_MEMORY_S]
+            comps.append(('system', check_system(read_cpu_temp(), uv, len(self.uv_times), free, os.getloadavg()[0],
                                                  os.cpu_count(), read_can_status())))
             arr = self.DiagnosticArray()
             arr.header.stamp = self.get_clock().now().to_msg()
@@ -280,8 +289,10 @@ def main():
             summ.values = [self.KeyValue(key='level', value=LEVEL_NAME[lv]),
                            self.KeyValue(key='problems', value=str(len(allp)))]
             self.pub.publish(summ)
-            if self.print_summary and now - self.last_print >= 1.0:
-                self.last_print = now
+            # print when the verdict changes, otherwise a reminder every 10 s
+            line = (lv, msg)
+            if self.print_summary and (line != self.last_msg or now - self.last_print >= 10.0):
+                self.last_print, self.last_msg = now, line
                 print('%s %-5s %s' % (time.strftime('%H:%M:%S'), LEVEL_NAME[lv], msg), flush=True)
 
     rclpy.init(args=sys.argv)

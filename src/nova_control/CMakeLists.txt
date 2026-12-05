@@ -27,7 +27,7 @@ target_link_libraries(nova_control_node
   ${diagnostic_msgs_TARGETS} ${nova_msgs_TARGETS})
 
 install(TARGETS nova_control_node DESTINATION lib/${PROJECT_NAME})
-install(PROGRAMS scripts/novactl scripts/nova_health DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/novactl scripts/nova_health scripts/nova_supervisor DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 
 ament_package()
