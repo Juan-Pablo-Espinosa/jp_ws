@@ -84,22 +84,22 @@ and the motor ranges minus the 10° ankle margin, the pitch range for a given ro
 | ±12° | −9.4 .. +12.4 |
 | ±15° | −6.1 .. +9.2 |
 
-**What the node does today:** it shrinks the pitch/roll box (all four limits by the same factor)
-until all four corners fit. With the config's pitch −23..+25 / roll ±20 it ends at **pitch
-−11.5..+12.5°, roll ±10°**.
+**What the node does (since 2026-12-05):** the limit is per MOTOR. Each ankle motor stays inside its
+measured range minus the 10° ankle margin; every ankle target is clamped motor by motor, and
+pitch and roll ramp together (a straight line, which stays inside the allowed region). The
+pitch / roll joint limits are how far each axis reaches ALONE: **pitch −22.4..+25.0°, roll
+±20°** (roll limited by the config). Combined poses are allowed up to the motor limits (the table
+above). The default pitch (+12.5°) now has ~12° of room. An ankle motor found past its limit by
+more than `position_hard_margin` → DAMP (fault).
 
-**Problem:** the sim's default pitch (+12.5°) is now ON the +12.5° limit (and inside the 0.1 rad
-soft-stop zone). Near the standing pose the node would fade the policy's pitch targets.
-Before the ankle is enabled under a policy, decide one of:
-1. **Train with the coupled limit.** In the sim, project the ankle targets onto the motor-range
-   constraint: `m = A·q`, each motor within its range (equations in §3). This is the most honest
-   option and keeps the full workspace.
-2. **Train with a box that fits** and contains the default with room around it, e.g. roll ±5°
-   and pitch −16.9..+20° (default 12.5° has 7.5° above it). Then set the same box in the config.
-3. **Change the default pitch** in training to something nearer 0.
+**For training:** the policy sees two independent joints, but the real limit is coupled. Either
+model the motor constraint in the sim (project targets: `m = A·q`, each motor within its range;
+best), or train inside a box that fits (table above). Targets outside are clamped on the robot, so
+a policy that relies on corners it cannot reach will behave differently.
 
-The node can be changed to use the motor-range constraint directly instead of a box (ask JP;
-not done).
+**Speed:** the ankle ramp is `max_rate` 5 rad/s (config). In the simulator a fast move into a motor
+limit overshoots by several degrees (then the motor-range fault catches it). Measure the real
+overshoot with `ankle_test.py sweep/demo` at rising speeds before trusting fast ankle moves.
 
 ---
 
@@ -181,7 +181,7 @@ From `tools/characterize.py`, right leg, 2026-12-02, two runs (MANUAL §21):
 | knee | 0.157-0.166 (max 0.221) | 0.77-0.78 / 1.38-1.39 | 5.0-5.1 | 0.006° / 0.036 |
 | upper leadscrew | - | drag 0.67-0.84 (1-20 mm/s) | - | - |
 | lower leadscrew | - | drag 0.47-0.54 | - | - |
-| ankle | **not measured yet** | | | |
+| ankle | **not measured yet** (`tools/ankle_test.py sweep` gives friction at the foot) | | | |
 
 - Viscous damping b ≈ 0 on every joint. **All joints show stiction**: breakaway is 1.5-2.2× the
   moving friction, and breakaway varies ±30 % between runs.
@@ -229,7 +229,7 @@ Never randomize a **sign**. Signs must be right (§1).
 ## 8. Checklist before training a policy for the real robot
 
 - [ ] Every row of §1 checked in IsaacLab (+0.2 rad test). Ankle roll: done (JP). Ankle pitch: to do.
-- [ ] `tools/ankle_test.py` PASS on the leg.
+- [x] `tools/ankle_test.py` PASS on the leg (2026-12-05, twice).
 - [ ] The default pose is reachable on the hardware (ankle pitch 12.5° vs the coupled limit, §2).
 - [ ] Joint limits in the sim at or inside §2; leadscrews 0..85 mm.
 - [ ] Ankle: coupled range + coupled torque modelled, or a box that fits (§2, §3).

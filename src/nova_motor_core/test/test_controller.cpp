@@ -926,27 +926,95 @@ TEST(MeasuredRanges, OutsideTheMeasuredRangeIsStillRefused) {
   EXPECT_NE(res.message.find("measured_ranges_deg"), std::string::npos) << res.message;
 }
 
-TEST(MeasuredRanges, AnkleLimitsShrinkToFitBothMotorsAndNeverGrow) {
+TEST(MeasuredRanges, AnkleLimitsArePerMotor) {
+  // JP 2026-12-05: pitch and roll share both motors -> the limit is per MOTOR. The pitch/roll
+  // joint limits = how far each axis reaches alone (never past the config); poses are clamped
+  // motor by motor (next test).
   Rig r;
   r.cfg.range_margin = 0;
+  r.cfg.ankle_range_margin = 0;
   const double z = 1.57;
   const auto base = r.cfg.ankles[1];
   ASSERT_EQ(base.name, "right_ankle");
-  // plenty of room: unchanged
+  // plenty of room: the config's limits
   for (auto n : {"right_ankle_motor_left", "right_ankle_motor_right"}) setRange(r.cfg, n, -60, 240);
   r.make(calZeros(r.cfg, 0.2, z), {});
   EXPECT_DOUBLE_EQ(r.ctl->config().ankles[1].pitch.max, base.pitch.max);
-  // 40 deg on one side of one motor only: shrunk
+  EXPECT_DOUBLE_EQ(r.ctl->config().ankles[1].roll.min, base.roll.min);
+  // motor_left (sign +1) can go only 40 deg below flat: limits only what needs it
   setRange(r.cfg, "right_ankle_motor_left", z / kD - 40, 240);
   r.make(calZeros(r.cfg, 0.2, z), {});
   const auto& a = r.ctl->config().ankles[1];
-  EXPECT_LT(a.pitch.max, base.pitch.max);
-  EXPECT_LE(2.16 * -a.pitch.min + 2.13 * -a.roll.min, 40 * kD + 1e-9);
-  // no room at all: refuses
+  const double lp = base.linear.a_pitch, lr = base.linear.a_roll;  // 2.51, -2.28
+  EXPECT_NEAR(a.pitch.min, -40 * kD / lp, 0.002);         // pitch alone: motor_left = lp * pitch
+  EXPECT_NEAR(a.roll.max, -40 * kD / lr, 0.002);          // roll alone: motor_left = lr * roll
+  EXPECT_DOUBLE_EQ(a.pitch.max, base.pitch.max);          // the other directions: unchanged
+  EXPECT_DOUBLE_EQ(a.roll.min, base.roll.min);
+  // flat itself not inside the range (margin larger than the room): refuses to enable
+  r.cfg.ankle_range_margin = 6 * kD;
   setRange(r.cfg, "right_ankle_motor_left", z / kD - 2, 240);
   r.make(calZeros(r.cfg, 0.2, z), {});
   r.run(20);
   EXPECT_FALSE(r.cmd(Command::Enable).ok);
+}
+
+TEST(MeasuredRanges, AnkleTargetIsClampedPerMotorAndStaysActive) {
+  Rig r;
+  r.cfg.range_margin = 0;
+  r.cfg.ankle_range_margin = 0;
+  const double z = 1.57;
+  for (auto n : {"right_ankle_motor_left", "right_ankle_motor_right"}) setRange(r.cfg, n, -60, 240);
+  setRange(r.cfg, "right_ankle_motor_left", z / kD - 40, 240);
+  // bench speed (the config's 5 rad/s on this light, lightly damped test motor overshoots the
+  // clamp by ~9 deg: then the motor-range fault below catches it, which is what it is for)
+  for (auto* jp : {&r.cfg.ankles[1].pitch, &r.cfg.ankles[1].roll}) jp->max_rate = 0.5;
+  r.make(calZeros(r.cfg, 0.2, z), {});
+  r.toStandby();
+  ASSERT_TRUE(r.cmd(Command::Arm).ok);
+  const auto& lin = r.cfg.ankles[1].linear;
+  // each joint inside its own limit, but together they need motor_left at about -95 deg
+  const double p = -0.27, rr = 0.30;
+  ASSERT_LT(lin.a_pitch * p + lin.a_roll * rr, -70 * kD);
+  for (int i = 0; i < 1600; ++i) {
+    r.ctl->submitActions({"right_ankle_pitch", "right_ankle_roll"}, {p, rr});
+    r.run(1);
+  }
+  ASSERT_EQ(r.mode(), RobotMode::Active) << r.ctl->snapshot().last_event;
+  EXPECT_GT(r.right.motor(15).x, z - 40 * kD - 1 * kD);   // the motor stopped at its limit
+  EXPECT_LT(r.right.motor(15).x, z - 40 * kD + 1 * kD);   // ... and went there (not stuck at 0)
+  // the reported targets are the pose the clamped motors give (no fake tracking error)
+  const double tp = r.joint("right_ankle_pitch").target, tr = r.joint("right_ankle_roll").target;
+  EXPECT_NEAR(lin.a_pitch * tp + lin.a_roll * tr, -40 * kD, 0.5 * kD);
+  EXPECT_NEAR(r.joint("right_ankle_pitch").position, tp, 1 * kD);
+  EXPECT_NEAR(r.joint("right_ankle_roll").position, tr, 1 * kD);
+}
+
+TEST(MeasuredRanges, AnkleMotorPastItsRangeFaults) {
+  Rig r;
+  r.cfg.range_margin = 0;
+  r.cfg.ankle_range_margin = 0;
+  const double z = 1.57;
+  for (auto n : {"right_ankle_motor_left", "right_ankle_motor_right"}) setRange(r.cfg, n, -60, 240);
+  setRange(r.cfg, "right_ankle_motor_left", z / kD - 40, 240);
+  r.make(calZeros(r.cfg, 0.2, z), {});
+  r.toStandby();
+  // pushed (by hand / a fall) to pitch -15, roll +15 deg: each joint inside its limit, but
+  // motor_left about -72 deg, far past -40 - hard margin
+  const auto& lin = r.cfg.ankles[1].linear;
+  const double p = -15 * kD, rr = 15 * kD;
+  const auto& ml = r.cfg.motors[r.cfg.findMotor("right_ankle_motor_left")];
+  const auto& mr = r.cfg.motors[r.cfg.findMotor("right_ankle_motor_right")];
+  // pushed slowly (a hand, not a jump: a jump looks like a motor reboot), motors held back
+  r.right.motor(15).stuck = r.right.motor(16).stuck = true;
+  for (int i = 1; i <= 400 && r.mode() == RobotMode::Standby; ++i) {
+    const double f = i / 400.0;
+    r.right.motor(15).x = z + ml.sign * f * (lin.a_pitch * p + lin.a_roll * rr);
+    r.right.motor(16).x = z + mr.sign * f * (lin.b_pitch * p + lin.b_roll * rr);
+    r.run(1);
+  }
+  EXPECT_EQ(r.mode(), RobotMode::Damp);
+  EXPECT_NE(r.ctl->snapshot().last_event.find("outside its range"), std::string::npos)
+      << r.ctl->snapshot().last_event;
 }
 
 // Exactly today's robot: left leg unplugged, ankle and leadscrew motors switched off.

@@ -226,6 +226,11 @@ class Controller {
     double seed_p = 0, seed_r = 0;
     double cmd_ma = 0, cmd_mb = 0;  // last valid motor targets (relative)
     bool cmd_valid = false;
+    // Per-motor limits (relative, signed like cmd_ma/cmd_mb, measured range minus ankle margin).
+    // Pitch and roll share both motors, so the real limit is per MOTOR, not a pitch/roll box:
+    // every target is clamped motor by motor (JP 2026-12-05).
+    bool mlim = false;
+    double mlo[2] = {0, 0}, mhi[2] = {0, 0};
   };
 
   struct PrisRt {

@@ -76,24 +76,25 @@ DESCRIPTION = os.path.join(REPO, 'src', 'nova_ros2_control', 'scripts', 'nova_de
 #     2026-11-23: stalled at 0.80 Nm with a 1.0 Nm cap). Higher kd -> the cap is the real limit.
 # torque: per joint KIND (the name without the side prefix). A joint not listed (e.g. an arm joint)
 #     gets `frac` of its cap in the full config - so the levels work for any limb.
+# ankle_torque: cap per ANKLE motor (RS02, full 17 N*m) with make-config --ankle (~2.4x at the foot).
 LEVELS = {
-    'weak':   dict(torque={'hip_pitch': 12, 'hip_roll': 12, 'hip_yaw': 5, 'knee_pitch': 8}, frac=0.10,
+    'weak':   dict(torque={'hip_pitch': 12, 'hip_roll': 12, 'hip_yaw': 5, 'knee_pitch': 8}, ankle_torque=3, frac=0.10,
                    kp=1.0, rate=0.2, lag=0.35, vel=1.5, screw_torque=1.2, screw_speed=5.0, screw_kd=3.0),
-    'medium': dict(torque={'hip_pitch': 22, 'hip_roll': 15, 'hip_yaw': 7, 'knee_pitch': 22}, frac=0.20,
+    'medium': dict(torque={'hip_pitch': 22, 'hip_roll': 15, 'hip_yaw': 7, 'knee_pitch': 22}, ankle_torque=6, frac=0.20,
                    kp=1.0, rate=0.8, lag=0.40, vel=2.5, screw_torque=1.5, screw_speed=15.0, screw_kd=4.0),
-    'strong': dict(torque={'hip_pitch': 40, 'hip_roll': 20, 'hip_yaw': 11, 'knee_pitch': 40}, frac=0.33,
+    'strong': dict(torque={'hip_pitch': 40, 'hip_roll': 20, 'hip_yaw': 11, 'knee_pitch': 40}, ankle_torque=10, frac=0.33,
                    kp=1.0, rate=1.5, lag=0.45, vel=4.0, screw_torque=2.0, screw_speed=30.0, screw_kd=5.0),
     # 'policy': the FINAL node's behaviour (targets straight to the PD like the sim + soft stop +
     # limit brake; no ramp, no lag fault) at the strong level's torque caps. For tools that send
     # SMOOTH policy-like trajectories (traj_test.py, characterize.py). move.py / bench_check.py
     # refuse it: their step targets would hit the PD as steps.
-    'policy': dict(torque={'hip_pitch': 40, 'hip_roll': 20, 'hip_yaw': 11, 'knee_pitch': 40}, frac=0.33,
+    'policy': dict(torque={'hip_pitch': 40, 'hip_roll': 20, 'hip_yaw': 11, 'knee_pitch': 40}, ankle_torque=10, frac=0.33,
                    kp=1.0, rate=3.0, lag=0.45, vel=6.0, screw_torque=2.0, screw_speed=30.0, screw_kd=5.0,
                    passthrough=True),
 }
 
 
-def make_config(level, leg='right', leadscrews=False):
+def make_config(level, leg='right', leadscrews=False, ankle=False):
     """leg = the motor-name prefix to power (right / left, or e.g. right_arm ... for other limbs)."""
     L = LEVELS[level]
     with open(MAIN) as f:
@@ -115,6 +116,10 @@ def make_config(level, leg='right', leadscrews=False):
             # from the hardware, so -5 mm still leaves ~5 mm.
             pr['hard_limit_margin_mm'] = max(pr['hard_limit_margin_mm'], 5.0)
             continue
+        if ankle and m['role'] == 'ankle' and name.startswith(leg + '_'):
+            m['enabled'] = True
+            m['torque_limit'] = min(m['torque_limit'], L['ankle_torque'])
+            continue
         if m['role'] != 'revolute' or not name.startswith(leg + '_'):
             m['enabled'] = False
             continue
@@ -125,6 +130,14 @@ def make_config(level, leg='right', leadscrews=False):
         jt['kd'] = jt['kd'] * math.sqrt(L['kp'])
         jt['max_rate'] = min(jt['max_rate'], L['rate'])
         jt['max_tracking_error'] = min(jt.get('max_tracking_error') or 9, L['lag'])
+    if ankle:   # the ankle's pitch/roll joints: the level's speed and lag fault
+        for an, ac in c['ankles'].items():
+            if not an.startswith(leg + '_'):
+                continue
+            for key in ('pitch', 'roll'):
+                jt = ac[key]
+                jt['max_rate'] = min(jt['max_rate'], L['rate'])
+                jt['max_tracking_error'] = min(jt.get('max_tracking_error') or 9, L['lag'])
     c['robot']['full_strength'] = False   # bench config: torque-limited
     for key in [k for k in c if k.startswith('x-')]:
         del c[key]
@@ -179,6 +192,61 @@ def joint_limits(path):
             out[name] = (pr['min_mm'] + pr['target_margin_mm'], pr['max_mm'] - pr['target_margin_mm'],
                          pr['max_speed_mm_s'])
             DEFAULTS[name] = pr.get('default_mm', pr['min_mm'])
+    for an, ac in (c.get('ankles') or {}).items():
+        ms = [c['motors'][ac[k]] for k in ('motor_left', 'motor_right')]
+        if any(m.get('enabled') is False for m in ms):
+            continue
+        lim = ankle_limits(c, an)
+        for key in ('pitch', 'roll'):
+            out[ac[key + '_joint']] = lim[key] + (ac[key]['max_rate'],)
+            DEFAULTS[ac[key + '_joint']] = ac[key].get('default', 0.0)
+    return out
+
+
+def ankle_limits(c, ankle):
+    """Like the node (controller.cpp applyMeasuredRanges), linear model: per-motor limits
+    (signed rad from flat: measured range minus ankle_margin) and how far pitch / roll each reach
+    alone inside the config box. Returns dict(pitch=(lo, hi), roll=(lo, hi), A=2x2, mlo, mhi or None)."""
+    ac = c['ankles'][ankle]
+    box = {k: (ac[k]['min'], ac[k]['max']) for k in ('pitch', 'roll')}
+    lin = ac.get('linear') or {}
+    A = [[lin.get('left_pitch', 2.16), lin.get('left_roll', 2.13)],
+         [lin.get('right_pitch', 2.16), lin.get('right_roll', -2.13)]]
+    out = dict(pitch=box['pitch'], roll=box['roll'], A=A, mlo=None, mhi=None)
+    ranges = c.get('measured_ranges_deg') or {}
+    try:
+        with open(os.path.expanduser(c['robot']['calibration_file'])) as f:
+            zeros = (yaml.safe_load(f) or {}).get('zero_offsets') or {}
+    except OSError:
+        return out
+    margin = math.radians(ranges.get('ankle_margin', ranges.get('margin', 6.0)))
+    mlo, mhi = [], []
+    for k in ('motor_left', 'motor_right'):
+        name = ac[k]
+        m = c['motors'][name]
+        if not ranges.get(name) or zeros.get(name) is None or ac.get('model', 'linear') != 'linear':
+            return out
+        lo, hi = sorted(math.radians(x) for x in ranges[name])
+        z = (lo + hi) / 2 + math.remainder(zeros[name] - (lo + hi) / 2, 2 * math.pi)
+        lo, hi = lo + margin - z, hi - margin - z
+        if m['positive_direction'] != c['robot']['motor_native_positive']:
+            lo, hi = -hi, -lo
+        mlo.append(lo)
+        mhi.append(hi)
+
+    def fits(p, r):
+        return all(mlo[i] <= A[i][0] * p + A[i][1] * r <= mhi[i] for i in range(2))
+
+    def reach(pitch, limit):
+        best = 0.0
+        for i in range(1, 2001):
+            v = limit * i / 2000
+            if not (fits(v, 0.0) if pitch else fits(0.0, v)):
+                break
+            best = v
+        return best
+    out.update(pitch=(reach(True, box['pitch'][0]), reach(True, box['pitch'][1])),
+               roll=(reach(False, box['roll'][0]), reach(False, box['roll'][1])), mlo=mlo, mhi=mhi)
     return out
 
 
@@ -218,13 +286,14 @@ def main():
     ap.add_argument('cmd', nargs='?', choices=['make-config'], help='write the level configs')
     ap.add_argument('--speed', type=float, default=10.0, help='deg/s (rotary joints)')
     ap.add_argument('--leadscrews', action='store_true', help='make-config: also power the leadscrews of that side')
+    ap.add_argument('--ankle', action='store_true', help='make-config: also power the ankle of that side (2 motors)')
     ap.add_argument('--side', default='right', help='make-config: motor-name prefix to power (default right)')
     ap.add_argument('--stale-ok', action='store_true',
                     help='run even if nova_robot.yaml changed after make-config (only to undo a move made with the old config)')
     a = ap.parse_args()
     if a.cmd == 'make-config':
         for level in LEVELS:
-            path, c = make_config(level, leg=a.side, leadscrews=a.leadscrews)
+            path, c = make_config(level, leg=a.side, leadscrews=a.leadscrews, ankle=a.ankle)
             print(path)
             for n, m in c['motors'].items():
                 if m.get('enabled') is not False and m['role'] == 'prismatic':
@@ -232,6 +301,8 @@ def main():
                     print('  %-24s torque %4.1f Nm  kd %.1f  max %.1f mm/s (%.1f near the ends)  travel %.1f..%.1f mm'
                           % (n, m['torque_limit'], pr['kd'], pr['max_speed_mm_s'], pr['slow_speed_mm_s'],
                              pr['min_mm'] + pr['target_margin_mm'], pr['max_mm'] - pr['target_margin_mm']))
+                elif m.get('enabled') is not False and m['role'] == 'ankle':
+                    print('  %-24s torque %4.1f Nm  (ankle motor)' % (n, m['torque_limit']))
                 elif m.get('enabled') is not False:
                     j = m['joint']
                     print('  %-24s torque %4.1f Nm  kp %5.1f  kd %4.2f  max %3.0f deg/s  lag fault %2.0f deg'

@@ -160,11 +160,9 @@ x-gains:
   knee_r: &knee_r
     {min: -2.09, max: 2.09, default: -0.30, kp: 75.0, kd: 7.05, max_rate: 5.0, max_accel: 60.0, damping_kd: 3.0, max_tracking_error: 0.5,
      brake_decel: 60.0, inertia: 0.221, gravity: 5.1}
-  # ANKLE RANGES ARE DELIBERATELY SMALL. With crank 29.2 mm / follower 63.2 mm the linkage
-  # can only swing ~0.96 rad of pitch IN TOTAL (shared with roll), far less than the sim's
-  # +-0.87 / +-0.44. Measure the real mechanical range (BENCH_TESTS.md test 6) before widening.
-  # SIM: the ankle PD must run on the Pi in joint space and send motor TORQUE (not done yet:
-  # the ankle is off until the mapping N_p=3 / N_r=1 is confirmed from CAD).
+  # ANKLES: the real range is far smaller than the sim's +-0.87 / +-0.44 (right ankle measured
+  # 2026-12-05, below). The PD runs per motor (shared kp/kd, see gain_match): joint-space gains
+  # are matched at the flat foot. The left ankle is not measured: keep it small.
   ankle_pitch_l: &ankle_pitch_l
     {min: -0.30, max: 0.30, default: 0.2189, kp: 150.0, kd: 4.81, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.4}
   # RIGHT ankle measured 2026-12-05 (phone, 26 poses): pitch -27.5 (toes up) .. +29.4 (toes down),
@@ -172,7 +170,9 @@ x-gains:
   # CONVENTION (JP 2026-12-05): pitch + = TOES DOWN; roll + = foot turns CCW SEEN FROM BEHIND
   # (right foot: OUTSIDE edge up). Roll confirmed in the URDF by JP; pitch still to check.
   # On the leg: tools/ankle_test.py (docs/RL_TRAINING_NOTES.md, "Signs").
-  # The node shrinks this box to fit both motors' ranges (coupled): pitch -11.5..+12.5, roll +-10.
+  # The node limits each MOTOR (measured range - ankle_margin); these min/max are the most each axis
+  # may reach alone (node prints the result: pitch -22.4..+25.0, roll +-20 today). Combined pitch +
+  # roll poses are clamped per motor (RL_TRAINING_NOTES §2).
   ankle_pitch_r: &ankle_pitch_r
     {min: -0.40, max: 0.436, default: 0.2186, kp: 150.0, kd: 4.81, max_rate: 5.0, max_accel: 60.0, damping_kd: 1.0, max_tracking_error: 0.4}
   ankle_roll: &ankle_roll_joint     # LEFT ankle (not measured yet)
@@ -283,12 +283,13 @@ motors:
     # motor turning POSITIVE lengthens it (bench, JP 2026-11-23: with cw, +2 mm shortened it)
     {bus: right_leg, id: 14, model: RS00, role: prismatic, positive_direction: ccw, torque_limit: 2.0, prismatic: *leadscrew}
   right_ankle_motor_left:
-    # OFF until the parallel ankle is mapped to the sim (JP, 2026-11-22): set enabled: true on both
-    {bus: right_leg, id: 15, model: RS02, role: ankle, positive_direction: ccw, torque_limit: 17.0, enabled: false}
+    # ON since 2026-12-05 (JP): mapped (ankle_linear_r), signs checked on the leg (ankle_test PASS x2),
+    # limits per motor (measured range - ankle_margin)
+    {bus: right_leg, id: 15, model: RS02, role: ankle, positive_direction: ccw, torque_limit: 17.0}
   right_ankle_motor_right:
     # mirrored: 15 counts UP and 16 counts DOWN for toes down (measured 2026-11-22), so 16 is cw
     # and both motors now read positive = toes down
-    {bus: right_leg, id: 16, model: RS02, role: ankle, positive_direction: cw, torque_limit: 17.0, enabled: false}
+    {bus: right_leg, id: 16, model: RS02, role: ankle, positive_direction: cw, torque_limit: 17.0}
 
 # -------------------------------------------------------------------------------------
 # ANKLES: two motors -> pitch + roll joints.

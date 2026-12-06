@@ -5,18 +5,24 @@ adds an entry at the end of a session and keeps **What is left** true. Rules: `C
 
 ---
 
-## Next bench session (JP): powered ankle sign test
+## Next bench session (JP): the ankle, enabled (sweep, then demo)
 
-Leg hanging free, foot clear of everything. Ankle roll sign is confirmed in the URDF (JP); pitch
-(+ = toes down) still to confirm in IsaacLab, but the test below checks both on the leg anyway.
+The node changed (per-motor ankle limits), so rebuild first. Leg hanging free, foot clear.
 ```bash
 cd ~/jp_ws && scripts/check_all.sh && source install/setup.bash
+python3 tools/move.py make-config --ankle          # bench levels now power the ankle too
 python3 tools/ankle_test.py make-config
+# 1. sign test again (new node code), weak: ankle only, 3 N m
 ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/ankle_test.yaml
-# second terminal:
-cd ~/jp_ws && source install/setup.bash && python3 tools/ankle_test.py      # 5 deg moves
+python3 tools/ankle_test.py                         # second terminal
+# 2. envelope + friction, same node (about 2.5 min at 7 deg/s)
+python3 tools/ankle_test.py sweep
+# 3. showcase: stop the node, start medium (whole right leg + ankle, 6 N m ankle motors)
+ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/move_medium.yaml
+python3 tools/ankle_test.py demo --speed 15         # then --speed 30
+python3 tools/move.py                               # by hand: ankle_pitch 10, ankle_roll -8, show, home
 ```
-Answer y/n after each move. Bring back `state/readings/ankle_test_*.txt`.
+Bring back `state/readings/ankle_test_*.txt`, `ankle_sweep_*.txt`, `ankle_demo_*.txt`.
 
 ---
 
@@ -203,7 +209,28 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
   (12.5°) is ON the limit. Open decision for training (RL_TRAINING_NOTES §2).
 - New **`tools/ankle_test.py`**: powered sign test on the leg (only the 2 ankle motors, 3 N·m,
   ramped, flat start/end, ±5° moves, y/n per move, wrong answer -> DAMP + what to flip). Checked
-  in the simulator both ways (all yes -> PASS; a "no" -> DAMP, exit 1). Not run on the leg.
+  in the simulator both ways (all yes -> PASS; a "no" -> DAMP, exit 1).
+- **ankle_test on the leg (JP): PASS twice** (`ankle_test_20261205-131121`, `-131446`). Toes down for
+  + pitch, CCW from behind for + roll. Tracking 4.6-5.0° for 5° commands at the 3 N·m cap;
+  efforts < 1.1 N·m. Phone: 5 / 6 / 6 / 4° for ±5° (phone ±1°): the measured matrix holds.
+- **Ankle enabled** (JP: "get it working"). Right ankle motors ON in `nova_robot.yaml`.
+  - **Per-motor limits in the node** (controller.cpp): each ankle motor stays within its measured
+    range minus `ankle_margin`; the requested pose is projected per motor BEFORE the ramp, pitch
+    and roll ramp together (straight line, stays inside the convex region), the motor clamp in
+    computeCommands is the last net, and an ankle motor past its range + hard margin -> DAMP.
+    Joint limits = reach of each axis alone: pitch −22.4..+25.0°, roll ±20°. The default pitch
+    (12.5°) is no longer on the limit. 3 new tests (85 pass).
+  - Found in testing: a `break` instead of `continue` would have skipped the right ankle's motor
+    check whenever the left ankle (unmeasured) came first; and independent pitch/roll ramps bent
+    the path into the motor clamp at full speed (overshoot 10° in the test plant). Both fixed.
+  - Test environment note: the shell profile puts `~/jp_ws/install/.../lib` on LD_LIBRARY_PATH,
+    so a scratch build's tests loaded the OLD core library (segfault after a header change).
+    Claude now builds/tests in a clean env (`env -i` + only the scratch install).
+  - `move.py make-config --ankle`: the bench levels power the ankle too (3/6/10 N·m per motor);
+    move.py moves `ankle_pitch` / `ankle_roll` with the same per-motor limits (`ankle_limits()`).
+  - `ankle_test.py sweep` (friction at the foot, edge laps, binding check) and `demo` (nods,
+    rolls, circles, figure 8). Simulator: sign PASS, sweep and demo complete (30°/s on medium:
+    tracking < 2.2°), 66 tool tests, smoke 3/3, supervisor 8/8. Not run on the leg yet.
 
 ### 2026-12-04 (Claude; JP on the ankle)
 - **The Pi froze during the ankle session. Cause: `check_bus.py` probed the EMPTY can1.**

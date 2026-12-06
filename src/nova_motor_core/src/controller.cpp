@@ -301,6 +301,8 @@ std::vector<std::string> Controller::startupReport() const {
       src = !motors_[j.motor].zero ? "measured_ranges_deg waits for calibration"
             : !motors_[j.motor].range_error.empty() ? "NOT USABLE: zero outside measured_ranges_deg"
                                                     : "measured_ranges_deg = the hardware";
+    if ((j.kind == JointKind::AnklePitch || j.kind == JointKind::AnkleRoll) && ankles_[j.ankle].mlim)
+      src = "how far this axis reaches alone: per-motor limits from measured_ranges_deg";
     out.push_back(j.name + ": limits [" + fmt(j.jp->min) + ", " + fmt(j.jp->max) + "] rad = [" +
                   fmt(j.jp->min * 180.0 / M_PI, 1) + ", " + fmt(j.jp->max * 180.0 / M_PI, 1) + "] deg (" +
                   src + "), default " + fmt(j.jp->default_pos));
@@ -318,6 +320,12 @@ std::vector<std::string> Controller::startupReport() const {
     out.push_back("  motor kp=" + fmt(a.kp_motor) + " kd=" + fmt(a.kd_motor) +
                   " -> joint kp pitch=" + fmt(gp) + " roll=" + fmt(gr) + " (requested " +
                   fmt(a.cfg->pitch.kp) + " / " + fmt(a.cfg->roll.kp) + ")");
+    if (a.mlim)
+      out.push_back("  per-motor limits (deg from flat, measured range minus " +
+                    fmt((cfg_.ankle_range_margin >= 0 ? cfg_.ankle_range_margin : cfg_.range_margin) * 180.0 / M_PI, 1) +
+                    " deg): motor_left " + fmt(a.mlo[0] * 180.0 / M_PI, 1) + " .. " + fmt(a.mhi[0] * 180.0 / M_PI, 1) +
+                    ", motor_right " + fmt(a.mlo[1] * 180.0 / M_PI, 1) + " .. " + fmt(a.mhi[1] * 180.0 / M_PI, 1) +
+                    "; pitch/roll limits = reach of each axis alone, combined poses clamped per motor");
   }
   for (const auto& p : pris_) {
     out.push_back(joints_[p.joint].name + ": persisted " +
@@ -924,13 +932,18 @@ void Controller::applyMeasuredRanges() {
     jp.default_pos = clampd(jp.default_pos, lo, hi);
   }
 
-  // Ankles: shrink the pitch/roll limits (never grow them) until every corner of the pitch/roll
-  // box keeps both motors inside their measured range.
+  // Ankles: the real limit is per MOTOR (pitch and roll share both motors). Each motor keeps its
+  // measured range minus the ankle margin: every ankle target is clamped motor by motor in
+  // computeCommands. The pitch / roll joint limits become how far each axis reaches with the other
+  // at 0 (inside the config's box): what one joint alone can do. (Was: the whole box shrunk until
+  // all four corners fit, which left the sim's default pitch on the limit.)
   for (size_t a = 0; a < ankles_.size(); ++a) {
     auto& ac = cfg_.ankles[a];
     const auto& base = base_cfg_.ankles[a];
+    auto& ar = ankles_[a];
     ac.pitch = base.pitch;
     ac.roll = base.roll;
+    ar.mlim = false;
     MotorRt* mm[2] = {&motors_[ac.motor_a], &motors_[ac.motor_b]};
     double lo[2] = {-1e9, -1e9}, hi[2] = {1e9, 1e9};
     bool any = false, bad = false;
@@ -940,29 +953,42 @@ void Controller::applyMeasuredRanges() {
       if (!relative(*mm[k], lo[k], hi[k], mm[k]->range_error)) bad = true;
     }
     if (!any || bad) continue;
-    double scale = 0.0;
-    for (int step = 100; step >= 20 && scale == 0.0; --step) {
-      const double s = step / 100.0;
-      bool fits = true;
-      for (double p : {base.pitch.min, base.pitch.max})
-        for (double r : {base.roll.min, base.roll.max}) {
-          double m0, m1;
-          if (!ankles_[a].kin->inverse(p * s, r * s, m0, m1) || m0 < lo[0] || m0 > hi[0] ||
-              m1 < lo[1] || m1 > hi[1])
-            fits = false;
-        }
-      if (fits) scale = s;
-    }
-    if (scale == 0.0) {
+    const auto fits = [&](double p, double r) {
+      double m0, m1;
+      return ar.kin->inverse(p, r, m0, m1) && m0 >= lo[0] && m0 <= hi[0] && m1 >= lo[1] && m1 <= hi[1];
+    };
+    if (!fits(0.0, 0.0)) {
       for (auto* m : mm)
         m->range_error = "ankle neutral is too close to the end of a measured motor range: "
                          "recalibrate with the foot flat or fix measured_ranges_deg";
       continue;
     }
-    for (auto* jp : {&ac.pitch, &ac.roll}) {
-      jp->min *= scale;
-      jp->max *= scale;
-      jp->default_pos = clampd(jp->default_pos, jp->min, jp->max);
+    // how far one axis reaches (other axis 0), never past the config's limit
+    const auto reach = [&](bool pitch, double limit) {
+      constexpr int kSteps = 2000;
+      double best = 0.0;
+      for (int i = 1; i <= kSteps; ++i) {
+        const double v = limit * i / kSteps;
+        if (!(pitch ? fits(v, 0.0) : fits(0.0, v))) break;
+        best = v;
+      }
+      return best;
+    };
+    ac.pitch.min = reach(true, base.pitch.min);
+    ac.pitch.max = reach(true, base.pitch.max);
+    ac.roll.min = reach(false, base.roll.min);
+    ac.roll.max = reach(false, base.roll.max);
+    for (int k = 0; k < 2; ++k) {
+      ar.mlo[k] = lo[k];
+      ar.mhi[k] = hi[k];
+    }
+    ar.mlim = true;
+    ac.pitch.default_pos = clampd(ac.pitch.default_pos, ac.pitch.min, ac.pitch.max);
+    ac.roll.default_pos = clampd(ac.roll.default_pos, ac.roll.min, ac.roll.max);
+    // the default POSE (both together) must fit too: pull it toward flat until it does
+    for (int i = 0; i < 100 && !fits(ac.pitch.default_pos, ac.roll.default_pos); ++i) {
+      ac.pitch.default_pos *= 0.95;
+      ac.roll.default_pos *= 0.95;
     }
   }
 }
@@ -1284,7 +1310,22 @@ void Controller::safetyChecks(TimePoint now) {
         }
       }
     }
+    // ankle motors: the range limit is per motor, so check each motor too
+    for (const auto& a : ankles_) {
+      if (!fault.empty()) break;
+      if (!a.mlim) continue;  // this ankle has no measured range (e.g. the left one today)
+      const MotorRt* mm[2] = {&motors_[a.cfg->motor_a], &motors_[a.cfg->motor_b]};
+      for (int k = 0; k < 2 && fault.empty(); ++k) {
+        const auto& m = *mm[k];
+        if (!m.active || !m.online || !m.frame_valid || !m.zero) continue;
+        const double rel = m.cfg->sign * (m.theta() - *m.zero);
+        if (rel < a.mlo[k] - sf.position_hard_margin || rel > a.mhi[k] + sf.position_hard_margin)
+          fault = m.cfg->name + " at " + fmt(rel * 180.0 / M_PI, 1) +
+                  " deg from flat is outside its range (ankle linkage near its singular pose?)";
+      }
+    }
     for (auto& p : pris_) {
+      if (!fault.empty()) break;
       const auto& m = motors_[p.motor];
       if (!m.active || !p.st.homed || !std::isfinite(p.mm)) continue;
       const auto& pp = m.cfg->prismatic;
@@ -1524,6 +1565,41 @@ void Controller::runMode(TimePoint now) {
         setMode(RobotMode::Standby, "no action for " + fmt(sf.action_timeout_ms, 0) + " ms: holding", now);
         return;
       }
+      // Ankles: bring the requested POSE inside both motors' limits first, so the ramp below
+      // slows down into the limit instead of being stopped dead by the motor clamp.
+      std::vector<double> ankle_req(2 * ankles_.size(), NAN);
+      for (size_t a = 0; a < ankles_.size(); ++a) {
+        const auto& ar = ankles_[a];
+        double p = joints_[ar.j_pitch].requested, r = joints_[ar.j_roll].requested;
+        if (!std::isfinite(p) || !std::isfinite(r)) continue;
+        p = clampd(p, ar.cfg->pitch.min, ar.cfg->pitch.max);
+        r = clampd(r, ar.cfg->roll.min, ar.cfg->roll.max);
+        double ma, mb;
+        if (ar.mlim && ar.kin->inverse(p, r, ma, mb)) {
+          const double ca = clampd(ma, ar.mlo[0], ar.mhi[0]), cb = clampd(mb, ar.mlo[1], ar.mhi[1]);
+          double pp, rr;
+          if ((ca != ma || cb != mb) && ar.kin->forward(ca, cb, p, r, pp, rr)) {
+            p = pp;
+            r = rr;
+          }
+        }
+        ankle_req[2 * a] = p;
+        ankle_req[2 * a + 1] = r;
+      }
+      // ...and ramp pitch and roll TOGETHER (both arrive at the same time = a straight line in
+      // pitch/roll): the allowed region is convex, so a straight line between two allowed poses
+      // never leaves it. Independent ramps bend the path out of it, into the motor clamp.
+      std::vector<double> ankle_scale(2 * ankles_.size(), 1.0);
+      for (size_t a = 0; a < ankles_.size(); ++a) {
+        const auto& jp = joints_[ankles_[a].j_pitch];
+        const auto& jr = joints_[ankles_[a].j_roll];
+        if (!std::isfinite(ankle_req[2 * a]) || !std::isfinite(jp.target) || !std::isfinite(jr.target)) continue;
+        const double dp = std::abs(ankle_req[2 * a] - jp.target), dr = std::abs(ankle_req[2 * a + 1] - jr.target);
+        const double d = std::max(dp, dr);
+        if (d < 1e-6) continue;
+        ankle_scale[2 * a] = std::max(dp / d, 0.02);
+        ankle_scale[2 * a + 1] = std::max(dr / d, 0.02);
+      }
       for (auto& j : joints_) {
         if (j.kind == JointKind::Prismatic || !jointActive(j) || !std::isfinite(j.requested)) continue;
         if (sf.policy_targets == TargetMode::Passthrough && j.kind == JointKind::Revolute) {
@@ -1539,7 +1615,13 @@ void Controller::runMode(TimePoint now) {
           j.tvel = 0.0;
           continue;
         }
-        const double req = clampd(j.requested, j.jp->min, j.jp->max);
+        double req = clampd(j.requested, j.jp->min, j.jp->max);
+        double rate_scale = 1.0;
+        if (j.kind != JointKind::Revolute) {
+          const size_t k = 2 * j.ankle + (j.kind == JointKind::AnkleRoll ? 1 : 0);
+          if (std::isfinite(ankle_req[k])) req = ankle_req[k];
+          rate_scale = ankle_scale[k];
+        }
         if (!std::isfinite(j.target)) {
           j.target = j.valid ? j.pos : req;
           j.tvel = 0.0;
@@ -1551,8 +1633,9 @@ void Controller::runMode(TimePoint now) {
                 " rad in one action (policy lag?) - following it at max_rate/max_accel");
         }
         j.prev_req = j.requested;
-        const double gv = goalVelocity(req, now, j.jp->max_rate, j.gv_last, j.gv_t, j.gv);
-        rampStep(req, gv, j.jp->max_rate, j.jp->max_accel, dt_, j.target, j.tvel);
+        const double vmax = j.jp->max_rate * rate_scale, amax = j.jp->max_accel * rate_scale;
+        const double gv = goalVelocity(req, now, vmax, j.gv_last, j.gv_t, j.gv);
+        rampStep(req, gv, vmax, amax, dt_, j.target, j.tvel);
       }
       break;
     }
@@ -1670,6 +1753,19 @@ void Controller::computeCommands(TimePoint now) {
     if (!std::isfinite(tp) || !std::isfinite(tr)) continue;
     double ra, rb;
     if (a.kin->inverse(tp, tr, ra, rb)) {
+      if (a.mlim) {  // the real limit: each motor inside its measured range minus the margin
+        const double ca = clampd(ra, a.mlo[0], a.mhi[0]), cb = clampd(rb, a.mlo[1], a.mhi[1]);
+        if (ca != ra || cb != rb) {
+          ra = ca;
+          rb = cb;
+          double p, r;  // the foot pose the clamped motors give: that is the real target now
+          if (a.kin->forward(ra, rb, tp, tr, p, r)) {
+            joints_[a.j_pitch].target = p;
+            joints_[a.j_roll].target = r;
+            joints_[a.j_pitch].tvel = joints_[a.j_roll].tvel = 0.0;
+          }
+        }
+      }
       a.cmd_ma = ra;
       a.cmd_mb = rb;
       a.cmd_valid = true;

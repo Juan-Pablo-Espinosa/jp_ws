@@ -18,6 +18,14 @@ back, -deg, back. After each move it asks you what the foot did. A wrong directi
 go soft at once and it tells you which numbers in nova_robot.yaml to flip. You can also type
 the phone angle at each pose (free text, e.g. "5 deg toes down"); it is saved with the result.
 Ctrl+C at any time = motors soft, then off. Results: state/readings/ankle_test_<time>.txt
+
+More (any bench config that powers the ankle: ankle_test.yaml, or move.py make-config --ankle):
+    python3 ~/jp_ws/tools/ankle_test.py sweep [--speed 8] [--size 0.9]
+        slow pitch-only and roll-only back-and-forth (-> friction at the foot), then the EDGE of the
+        allowed range both ways (-> tracking, binding / rubbing spots). Report + CSV in readings/.
+    python3 ~/jp_ws/tools/ankle_test.py demo [--speed 30] [--size 0.6]
+        showcase: nods, rolls, circles both ways, figure 8. Needs a faster level for 30 deg/s
+        (move_medium.yaml made with --ankle: 46 deg/s ramp); ankle_test.yaml caps it at 7 deg/s.
 """
 import argparse
 import datetime
@@ -105,9 +113,69 @@ def ask(question):
         print('  type y or n')
 
 
+# ---------------------------------------------------------------- sweep / demo (pure parts)
+def fits(lim, p, r):
+    """Pose allowed by the node? (move.ankle_limits(): the pitch/roll reach box + per-motor limits)"""
+    if not (lim['pitch'][0] <= p <= lim['pitch'][1] and lim['roll'][0] <= r <= lim['roll'][1]):
+        return False
+    if lim['mlo'] is None:
+        return True
+    A = lim['A']
+    return all(lim['mlo'][i] <= A[i][0] * p + A[i][1] * r <= lim['mhi'][i] for i in range(2))
+
+
+def edge_radius(lim, theta):
+    """How far from flat the foot may go in direction theta (pitch = cos, roll = sin), rad."""
+    lo, hi = 0.0, 1.5
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if fits(lim, mid * math.cos(theta), mid * math.sin(theta)):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def edge_point(lim, theta, frac):
+    r = frac * edge_radius(lim, theta)
+    return r * math.cos(theta), r * math.sin(theta)
+
+
+def loop_length(lim, frac, n=360):
+    pts = [edge_point(lim, 2 * math.pi * i / n, frac) for i in range(n + 1)]
+    return sum(math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(n))
+
+
+def friction(samples, dof, vmin):
+    """samples: dicts with tgt_v_<dof>, eff_<dof>. Moving + vs moving - at the same speed: the
+    difference is friction (gravity and offsets cancel). Returns (friction, offset) N*m or None."""
+    up = sorted(s['eff_' + dof] for s in samples if s['tgt_v_' + dof] > vmin)
+    dn = sorted(s['eff_' + dof] for s in samples if s['tgt_v_' + dof] < -vmin)
+    if len(up) < 10 or len(dn) < 10:
+        return None
+    med = lambda v: v[len(v) // 2]
+    return 0.5 * (med(up) - med(dn)), 0.5 * (med(up) + med(dn))
+
+
+def hot_spots(samples, key, floor):
+    """Samples whose |key| stands far above the rest (binding / rubbing): median + 4 MAD, > floor."""
+    v = sorted(abs(s[key]) for s in samples)
+    if len(v) < 20:
+        return []
+    med = v[len(v) // 2]
+    mad = sorted(abs(x - med) for x in v)[len(v) // 2]
+    thr = max(floor, med + 4 * max(mad, 0.02))
+    return [s for s in samples if abs(s[key]) > thr]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('cmd', nargs='?', choices=['make-config'])
+    ap.add_argument('cmd', nargs='?', choices=['make-config', 'sweep', 'demo'],
+                    help='none = the sign test; sweep = envelope + friction map; demo = showcase')
+    ap.add_argument('--speed', type=float, default=None,
+                    help='sweep/demo: foot speed deg/s (default sweep 8, demo 30; capped by the level)')
+    ap.add_argument('--size', type=float, default=None,
+                    help='sweep/demo: fraction of the allowed range to use (default sweep 0.9, demo 0.6)')
     ap.add_argument('--deg', type=float, default=5.0, help='size of each move from flat (max %.0f)' % MAX_DEG)
     ap.add_argument('--ankle', default='right_ankle')
     a = ap.parse_args()
@@ -130,6 +198,8 @@ def main():
     with open(mv.MAIN) as f:
         ank = yaml.safe_load(f)['ankles'][a.ankle]
     jn = {'pitch': ank['pitch_joint'], 'roll': ank['roll_joint']}
+    if a.cmd in ('sweep', 'demo'):
+        return motion(a, nl, mv, jn)
 
     link = nl.Link('ankle_test')
     if os.path.basename(link.config) != 'ankle_test.yaml':
@@ -215,6 +285,213 @@ def main():
             f.write('\n'.join(log) + '\n')
         print('saved ' + out)
     sys.exit(0 if ok_all else 1)
+
+
+# ---------------------------------------------------------------- sweep / demo (on the robot)
+def motion(a, nl, mv, jn):
+    """sweep: slow pitch-only and roll-only back-and-forth (friction), then the edge of the allowed
+    range, both ways (binding, tracking). demo: nods, rolls, circles, figure 8 for showing off.
+    Runs on any BENCH config that powers the ankle (ankle_test.yaml, move_*.yaml from
+    move.py make-config --ankle). The node's limits, ramp and torque caps still apply."""
+    sweep = a.cmd == 'sweep'
+    frac = min(max(a.size if a.size is not None else (0.9 if sweep else 0.6), 0.1), 0.95)
+    link = nl.Link('ankle_' + a.cmd)
+    cfg = link.cfg
+    js = link.snap()[3]
+    missing = [n for n in jn.values() if n not in js or not js[n][3]]
+    if missing:
+        link.close()
+        sys.exit('%s not powered / not valid in %s. Use ankle_test.yaml or a level made with\n'
+                 '  python3 tools/move.py make-config --ankle' % (', '.join(missing), os.path.basename(link.config)))
+    lim = mv.ankle_limits(cfg, a.ankle)
+    rate = min(cfg['ankles'][a.ankle][k]['max_rate'] for k in ('pitch', 'roll'))
+    v = math.radians(a.speed if a.speed is not None else (8.0 if sweep else 30.0))
+    if v > 0.8 * rate:
+        print('speed capped to %.0f deg/s by %s (ramp %.0f deg/s)' % (math.degrees(0.8 * rate),
+                                                                     os.path.basename(link.config), math.degrees(rate)))
+        v = 0.8 * rate
+    d = math.degrees
+    print('%s on %s: pitch %+.1f..%+.1f, roll %+.1f..%+.1f deg allowed alone; using %.0f %% of it, %.0f deg/s'
+          % (a.cmd, os.path.basename(link.config), d(lim['pitch'][0]), d(lim['pitch'][1]),
+             d(lim['roll'][0]), d(lim['roll'][1]), 100 * frac, d(v)))
+    if lim['mlo'] is not None:
+        print('per-motor limits (deg from flat): left %.0f..%.0f, right %.0f..%.0f'
+              % (d(lim['mlo'][0]), d(lim['mhi'][0]), d(lim['mlo'][1]), d(lim['mhi'][1])))
+
+    samples = []
+    stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+    os.makedirs(nl.OUT, exist_ok=True)
+    base = os.path.join(nl.OUT, 'ankle_%s_%s' % (a.cmd, stamp))
+
+    def follow(path, dur, phase):
+        """path(t) -> (pitch, roll) rad, sent at 50 Hz for dur s; samples recorded."""
+        t0 = time.monotonic()
+        prev = None
+        while True:
+            t = time.monotonic() - t0
+            if t > dur:
+                break
+            p, r = path(min(t, dur))
+            link.set({jn['pitch']: p, jn['roll']: r})
+            _, mode, ev, js = link.snap()
+            if mode != 'ACTIVE':
+                raise RuntimeError('node left ACTIVE (%s): %s' % (mode, ev))
+            jp, jr = js[jn['pitch']], js[jn['roll']]
+            tv = (0.0, 0.0) if prev is None else ((p - prev[0]) / 0.02, (r - prev[1]) / 0.02)
+            prev = (p, r)
+            samples.append(dict(t=t, phase=phase, req_p=p, req_r=r, tgt_p=jp[2], tgt_r=jr[2],
+                                pos_p=jp[0], pos_r=jr[0], eff_pitch=jp[1], eff_roll=jr[1],
+                                tgt_v_pitch=tv[0], tgt_v_roll=tv[1]))
+            time.sleep(0.02)
+
+    def hold(p, r, sec, phase):
+        follow(lambda t: (p, r), sec, phase)
+
+    def goto(p0, r0, p1, r1, phase):
+        dist = math.hypot(p1 - p0, r1 - r0)
+        dur = max(dist / v, 0.3)
+        follow(lambda t: (p0 + (p1 - p0) * t / dur, r0 + (r1 - r0) * t / dur), dur, phase)
+        hold(p1, r1, 0.5, phase)
+
+    def back_and_forth(dof, lo, hi, laps):
+        """0 -> hi -> lo -> ... -> 0 at constant speed v (one DOF)."""
+        pts = [0.0] + [hi, lo] * laps + [0.0]
+        for x0, x1 in zip(pts, pts[1:]):
+            if dof == 'pitch':
+                goto(x0, 0.0, x1, 0.0, 'pitch')
+            else:
+                goto(0.0, x0, 0.0, x1, 'roll')
+
+    def edge_loop(direction, laps, phase, f):
+        n = 720
+        pts = [edge_point(lim, direction * 2 * math.pi * i / n, f) for i in range(n + 1)]
+        seg = [math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(n)]
+        cum = [0.0]
+        for x in seg:
+            cum.append(cum[-1] + x)
+        L = cum[-1]
+        dur = L / v
+
+        def path(t):
+            s = (t / dur) * L
+            i = min(max(0, next((k for k in range(n) if cum[k + 1] >= s), n - 1)), n - 1)
+            w = 0.0 if seg[i] <= 0 else (s - cum[i]) / seg[i]
+            return (pts[i][0] + w * (pts[i + 1][0] - pts[i][0]), pts[i][1] + w * (pts[i + 1][1] - pts[i][1]))
+        p0, r0 = pts[0]
+        goto(0.0, 0.0, p0, r0, 'move')          # getting there / back: not part of the analysis
+        for _ in range(laps):
+            follow(path, dur, phase)
+        goto(p0, r0, 0.0, 0.0, 'move')
+
+    ok = True
+    print('\nLeg hanging free, foot clear of everything. Ctrl+C = stop (motors soft, then off).')
+    try:
+        input('Press Enter to start... ')
+        link.start(list(jn.values()))
+        _, _, _, js = link.snap()
+        p0, r0 = js[jn['pitch']][2], js[jn['roll']][2]
+        print('to flat...')
+        goto(p0 if math.isfinite(p0) else 0.0, r0 if math.isfinite(r0) else 0.0, 0.0, 0.0, 'flat')
+        hold(0.0, 0.0, 1.0, 'flat')
+        if sweep:
+            print('1/3 pitch only, slow, 2 laps (friction)')
+            back_and_forth('pitch', -frac * edge_radius(lim, math.pi), frac * edge_radius(lim, 0.0), 2)
+            print('2/3 roll only, slow, 2 laps (friction)')
+            back_and_forth('roll', -frac * edge_radius(lim, -math.pi / 2), frac * edge_radius(lim, math.pi / 2), 2)
+            print('3/3 the edge of the allowed range (%.0f %%), 2 laps each way' % (100 * frac))
+            edge_loop(+1, 2, 'edge_ccw', frac)
+            edge_loop(-1, 2, 'edge_cw', frac)
+        else:
+            ap_, ar_ = frac * min(edge_radius(lim, 0), edge_radius(lim, math.pi)), \
+                frac * min(edge_radius(lim, math.pi / 2), edge_radius(lim, -math.pi / 2))
+            print('nod (pitch) x3')
+            T = 2 * math.pi * ap_ / v
+            follow(lambda t: (ap_ * math.sin(2 * math.pi * t / T), 0.0), 3 * T, 'nod')
+            print('roll x3')
+            T = 2 * math.pi * ar_ / v
+            follow(lambda t: (0.0, ar_ * math.sin(2 * math.pi * t / T)), 3 * T, 'roll')
+            print('circles: 2 one way, 2 the other')
+            edge_loop(+1, 2, 'circle', frac)
+            edge_loop(-1, 2, 'circle', frac)
+            print('figure 8 x2')
+            k = 0.8                                   # stays inside: checked below
+            T = 2 * math.pi * math.hypot(2 * ap_ * k, ar_ * k) / v
+
+            def eight(t):
+                w = 2 * math.pi * t / T
+                return k * ap_ * math.sin(2 * w), k * ar_ * math.sin(w)
+            assert all(fits(lim, *eight(T * i / 200)) for i in range(201))
+            follow(eight, 2 * T, 'eight')
+        goto(samples[-1]['req_p'], samples[-1]['req_r'], 0.0, 0.0, 'flat')
+        print('done: back at flat')
+    except KeyboardInterrupt:
+        print('\nstopped by the operator')
+        ok = False
+    except RuntimeError as e:
+        print('\nSTOPPED: %s' % e)
+        ok = False
+    finally:
+        try:
+            if link.snap()[1] == 'ACTIVE' and samples:
+                goto(samples[-1]['req_p'], samples[-1]['req_r'], 0.0, 0.0, 'flat')
+        except Exception:
+            pass
+        link.finish()
+        link.close()
+    an = cfg['ankles'][a.ankle]
+    caps = [cfg['motors'][an[k]]['torque_limit'] for k in ('motor_left', 'motor_right')]
+    A = lim['A']   # most torque the two motors give at the foot, per axis (both pushing)
+    foot_cap = {'pitch': caps[0] * abs(A[0][0]) + caps[1] * abs(A[1][0]),
+                'roll': caps[0] * abs(A[0][1]) + caps[1] * abs(A[1][1])}
+    lines = report_motion(a.cmd, samples, lim, v, frac, ok, foot_cap)
+    if samples:
+        with open(base + '.csv', 'w') as f:
+            keys = list(samples[0])
+            f.write(','.join(keys) + '\n')
+            for s_ in samples:
+                f.write(','.join(s_[k] if isinstance(s_[k], str) else '%.5f' % s_[k] for k in keys) + '\n')
+    with open(base + '.txt', 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    print('\n'.join(lines))
+    print('saved %s.txt / .csv' % base)
+    sys.exit(0 if ok else 1)
+
+
+def report_motion(cmd, samples, lim, v, frac, ok, foot_cap):
+    d = math.degrees
+    L = ['ANKLE %s  %s  speed %.0f deg/s  size %.0f %%  %s' % (cmd.upper(), datetime.datetime.now().isoformat(' ', 'seconds'),
+                                                            d(v), 100 * frac, 'COMPLETED' if ok else 'STOPPED EARLY')]
+    if not samples:
+        return L + ['no samples']
+    moving = [s for s in samples if s['phase'] != 'flat']
+    for dof, k in (('pitch', 'p'), ('roll', 'r')):
+        err = [abs(s['tgt_' + k] - s['pos_' + k]) for s in moving if math.isfinite(s['tgt_' + k])]
+        eff = [abs(s['eff_' + dof]) for s in moving]
+        reached = [s['pos_' + k] for s in samples]
+        if err:
+            L.append('%-5s reached %+.1f..%+.1f deg   tracking error max %.2f deg (median %.2f)   |effort| max %.2f N*m'
+                     % (dof, d(min(reached)), d(max(reached)), d(max(err)), d(sorted(err)[len(err) // 2]), max(eff)))
+    for dof in ('pitch', 'roll') if cmd == 'sweep' else ():
+        fr = friction([s for s in samples if s['phase'] == dof], dof, 0.5 * v)
+        if fr:
+            L.append('%-5s friction %.2f N*m at the foot (moving %.0f deg/s), offset (gravity/bias) %+.2f N*m'
+                     % (dof, fr[0], d(v), fr[1]))
+    edge = [s for s in samples if s['phase'].startswith('edge')]   # sweep only (demo: no analysis)
+    for dof in ('pitch', 'roll') if edge else ():
+        top = sorted(edge, key=lambda s: -abs(s['eff_' + dof]))
+        L.append('%-5s along the edge: highest |effort| (available at the foot ~%.0f N*m):' % (dof, foot_cap[dof]))
+        shown = []
+        for s in top:
+            if len(shown) == 5:
+                break
+            if any(abs(s['pos_p'] - q[0]) < math.radians(3) and abs(s['pos_r'] - q[1]) < math.radians(3) for q in shown):
+                continue
+            shown.append((s['pos_p'], s['pos_r']))
+            L.append('   pitch %+5.1f roll %+5.1f deg: %+.2f N*m' % (d(s['pos_p']), d(s['pos_r']), s['eff_' + dof]))
+        hs = hot_spots(edge, 'eff_' + dof, 0.4 * foot_cap[dof])
+        L.append('   -> %s' % ('BINDING? %d samples above 40 %% of the available torque: look at the linkage '
+                               'at those poses' % len(hs) if hs else 'no binding (all well below 40 % of the available torque)'))
+    return L
 
 
 if __name__ == '__main__':
