@@ -98,8 +98,10 @@ best), or train inside a box that fits (table above). Targets outside are clampe
 a policy that relies on corners it cannot reach will behave differently.
 
 **Speed:** the ankle ramp is `max_rate` 5 rad/s (config). In the simulator a fast move into a motor
-limit overshoots by several degrees (then the motor-range fault catches it). Measure the real
-overshoot with `ankle_test.py sweep/demo` at rising speeds before trusting fast ankle moves.
+limit overshoots by several degrees (then the motor-range fault catches it). On the leg
+(2026-12-06, medium level, hanging free) the demo at 15 and 30 °/s inside 60 % of the range tracked
+within 1.0° / 1.6° max (median 0.45° / 0.69°), with effort under 2 N·m at the foot. Fast moves INTO a
+motor limit are still unmeasured on the leg.
 
 ---
 
@@ -181,7 +183,7 @@ From `tools/characterize.py`, right leg, 2026-12-02, two runs (MANUAL §21):
 | knee | 0.157-0.166 (max 0.221) | 0.77-0.78 / 1.38-1.39 | 5.0-5.1 | 0.006° / 0.036 |
 | upper leadscrew | - | drag 0.67-0.84 (1-20 mm/s) | - | - |
 | lower leadscrew | - | drag 0.47-0.54 | - | - |
-| ankle | **not measured yet** (`tools/ankle_test.py sweep` gives friction at the foot) | | | |
+| ankle (at the foot) | not measured | pitch 0.95 / roll 0.94 moving at 7 °/s (breakaway not measured) | pitch offset −0.17, roll −0.02 | tracking error median 0.38° pitch / 0.18° roll at 7 °/s |
 
 - Viscous damping b ≈ 0 on every joint. **All joints show stiction**: breakaway is 1.5-2.2× the
   moving friction, and breakaway varies ±30 % between runs.
@@ -219,7 +221,7 @@ Never randomize a **sign**. Signs must be right (§1).
 ## 7. Not measured yet (fill these in later)
 
 - Left leg: limits, zeros, ankle matrix, signs.
-- Ankle friction / inertia (`characterize.py` does not cover the ankle yet).
+- Ankle inertia and breakaway friction (moving friction measured 2026-12-06: ~0.95 N·m at the foot).
 - `obs_to_action_latency` (needs the policy running on the Pi).
 - IMU noise, bias, latency; foot contact.
 - Robot mass and CoM.
@@ -229,8 +231,8 @@ Never randomize a **sign**. Signs must be right (§1).
 ## 8. Checklist before training a policy for the real robot
 
 - [ ] Every row of §1 checked in IsaacLab (+0.2 rad test). Ankle roll: done (JP). Ankle pitch: to do.
-- [x] `tools/ankle_test.py` PASS on the leg (2026-12-05, twice).
-- [ ] The default pose is reachable on the hardware (ankle pitch 12.5° vs the coupled limit, §2).
+- [x] `tools/ankle_test.py` PASS on the leg (2026-12-05 twice, 2026-12-06 with per-motor limits).
+- [x] The default pose is reachable on the hardware: ankle pitch 12.5° is inside the per-motor limits; the sweep reached +22.8° pitch (2026-12-06).
 - [ ] Joint limits in the sim at or inside §2; leadscrews 0..85 mm.
 - [ ] Ankle: coupled range + coupled torque modelled, or a box that fits (§2, §3).
 - [ ] Gains, effort limits, default pose, action scale and joint order identical to the robot

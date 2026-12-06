@@ -5,24 +5,10 @@ adds an entry at the end of a session and keeps **What is left** true. Rules: `C
 
 ---
 
-## Next bench session (JP): the ankle, enabled (sweep, then demo)
+## Next bench session (JP)
 
-The node changed (per-motor ankle limits), so rebuild first. Leg hanging free, foot clear.
-```bash
-cd ~/jp_ws && scripts/check_all.sh && source install/setup.bash
-python3 tools/move.py make-config --ankle          # bench levels now power the ankle too
-python3 tools/ankle_test.py make-config
-# 1. sign test again (new node code), weak: ankle only, 3 N m
-ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/ankle_test.yaml
-python3 tools/ankle_test.py                         # second terminal
-# 2. envelope + friction, same node (about 2.5 min at 7 deg/s)
-python3 tools/ankle_test.py sweep
-# 3. showcase: stop the node, start medium (whole right leg + ankle, 6 N m ankle motors)
-ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/move_medium.yaml
-python3 tools/ankle_test.py demo --speed 15         # then --speed 30
-python3 tools/move.py                               # by hand: ankle_pitch 10, ankle_roll -8, show, home
-```
-Bring back `state/readings/ankle_test_*.txt`, `ankle_sweep_*.txt`, `ankle_demo_*.txt`.
+The right ankle is done and enabled (2026-12-06, see the diary). Next: the list below (tuning,
+then the steps toward locomotion).
 
 ---
 
@@ -52,10 +38,11 @@ Legend: [JP] needs JP on the robot · [code] code work · [policy] for whoever t
    changed to ~+-90 deg by JP on 2026-12-01).
 
 ### B. Things the robot needs before it walks
-8. [hw][code] **Ankle**: confirm the linkage ratios (N_p = 3 / N_r = 1?) from CAD, measure the
-   real range (geometry suggests ~0.96 rad total pitch), set directions, enable motors 15/16.
-   Then run the ankle PD in joint space as torque, like the sim (kp 150, kd 4.81 / 1.645).
-   The limit brake does NOT cover the ankle yet (revolute joints only) - add it with this.
+8. [code][JP] **Ankle** (right ankle measured, signs checked, enabled and tested 2026-12-06).
+   Left: measure it with `ankle_explore.py` and fit its matrix like the right one. Both: measure
+   overshoot of fast moves into a motor limit; maybe run the ankle PD in joint space as torque,
+   like the sim (kp 150, kd 4.81 / 1.645). The limit brake does NOT cover the ankle (the
+   per-motor clamp + motor-range DAMP fault do).
 9. [hw][code] **Exact zeros**: a jig or repeatable procedure, then `novactl calibrate`.
 10. [JP] **Real-time setup** on the Pi (README "Real-time setup") and check `/diagnostics`.
 11. [JP][code] **Left leg**: plug in, can1, measure ranges, directions (leadscrews still `cw`
@@ -177,6 +164,19 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
 ---
 
 ## Diary
+
+### 2026-12-06 (JP on the leg, Claude reading the reports)
+
+Right ankle on the leg with the per-motor limits node, all hanging free. **Everything passed.**
+- Sign test (ankle_test.yaml, 3 N m): PASS. ±5° commanded -> 4.7-4.9° measured, cross-talk ≤ 0.1°.
+- Sweep (7 °/s, 90 % of the range): reached pitch −20.1..+22.8°, roll ±18.2°. Tracking error max
+  0.95°. Friction at the foot ~0.95 N m in both pitch and roll, gravity offset small. Edge efforts
+  ≤ 1.8 N m of ~15 available: **no binding** anywhere on the edge.
+- Demo on move_medium.yaml (60 % of the range): 15 °/s tracking error max 0.98° (median 0.45);
+  30 °/s max 1.62° (median 0.69). Effort under 2 N m. Nods, rolls, circles, figure 8 all clean.
+- The ±1° JP saw on the phone is within the phone's accuracy; the encoders track within ~1°.
+- Still open: fast moves INTO a motor limit (overshoot) on the leg; ankle inertia/breakaway;
+  left ankle unmeasured. RL notes §2, §5, §7, §8 updated.
 
 ### 2026-12-05 (Claude; JP on the ankle)
 - **Right ankle mapped** with `tools/ankle_explore.py` (4 sessions; the good one is
