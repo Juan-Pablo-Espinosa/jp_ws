@@ -144,11 +144,13 @@ novactl status                       # in a second terminal, same exports
 ```bash
 python3 tools/check_bus.py --skip-power        # every motor answers?
 python3 tools/read_leg.py --once               # positions, temperatures
-python3 tools/move.py make-config --leadscrews # bench configs: weak / medium / strong / policy
+python3 tools/move.py make-config --leadscrews --ankle   # bench configs: weak / medium / strong / policy
 ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/move_weak.yaml
 ros2 run nova_control nova_health --print      # another terminal: robot health
 python3 tools/move.py                          # another terminal: first motion, weak level
 ```
+
+Which config each tool needs (and every argument): [`docs/COMMANDS.md` §0](docs/COMMANDS.md#0-which-config-for-which-tool-read-this-first).
 
 A new limb or joint must be brought up step by step before any motion: zero, direction, range, slow test. Follow [MANUAL §18](docs/MANUAL.md#18-bringing-up-a-new-joint-or-a-new-limb).
 
@@ -160,21 +162,24 @@ A new limb or joint must be brought up step by step before any motion: zero, dir
 | status of every motor | `novactl status` |
 | enable / arm / damp / off | `novactl enable` · `arm` · `damp` · `disable` |
 | robot health | `ros2 run nova_control nova_health --print` or `ros2 topic echo /nova/health` |
+| move the leg by hand | node on `move_weak.yaml`, then `python3 tools/move.py` |
+| show it off (photos / video) | node on `move_policy.yaml`, then `python3 tools/showcase.py` |
 | something went wrong | e-stop, then `novactl blackbox`, then [MANUAL playbooks](docs/MANUAL.md#17-situation-playbooks-if-x-happens-do-y) |
 
 The full list is in [`docs/COMMANDS.md`](docs/COMMANDS.md).
 
-## 5. Status (2026-12-02)
+## 5. Status (2026-12-06)
 
-**Right leg, on the bench:**
-- The hips, knee and both leadscrews are working.
-- Characterization and limit-brake tests pass at the policy level.
+**Right leg, on the bench: every motor working.**
+- Hips, knee and both leadscrews: characterized, limit-brake tests pass at the policy level.
+- Ankle: mapped, signs checked, per-motor limits, enabled; sweep and demo pass on the leg.
+- `tools/showcase.py` runs the whole leg (walking in the air, growing, poses) for photos / video.
 
 **Not done yet:**
-- **Ankle and left leg:** not powered.
-- **Arms:** not brought up.
-- **IMU:** not integrated.
-- **Policy:** not deployed.
+- **Left leg:** not built.
+- **Exact zeros:** set by eye; a zeroing tool is coming.
+- **Real-time setup** on the Pi, **IMU**, **foot contacts**, **fall detection**.
+- **Policy:** not deployed. **Arms:** not brought up.
 
 The details and the ordered to-do list are in [`docs/NOTEBOOK.md`](docs/NOTEBOOK.md).
 

@@ -853,6 +853,8 @@ CommandResult Controller::handle(Command c, const std::vector<std::string>& name
         p->st.theta_abs = m.theta();
         p->st.zero_theta = m.theta();
         p->st.homed = true;
+        p->st.still = true;
+        p->st.manual = false;
         p->recheck_theta = NAN;
         p->settled = false;
         p->ref_mm = NAN;
@@ -1051,7 +1053,28 @@ void Controller::resolveFrames() {
       for (auto& pr : pris_)
         if (&motors_[pr.motor] == &m) p = &pr;
       if (!p) continue;
-      if (p->st.homed) {
+      if (p->st.homed && p->st.manual) {
+        // typed by hand (tools/leadscrew_set.py): the nearest turn wins, whatever the offset
+        const double k = std::round((p->st.theta_abs - m.cont) / kTwoPi);
+        const double theta = m.cont + kTwoPi * k;
+        const double mm_per_rad = m.cfg->prismatic.lead_mm / kTwoPi * m.cfg->sign;
+        event(m.cfg->name + ": position set by hand (" + fmt((p->st.theta_abs - p->st.zero_theta) * mm_per_rad, 2) +
+              " mm): the motor's angle puts it at " + fmt((theta - p->st.zero_theta) * mm_per_rad, 2) + " mm -> HOMED");
+        p->st.theta_abs = theta;
+        p->st.manual = false;
+        p->st.still = true;
+        p->recheck_theta = NAN;
+        m.frame_offset = kTwoPi * k;
+        bumpPrismatic(*p, Clock::now());
+      } else if (p->st.homed && !p->st.still) {
+        event(m.cfg->name + ": its position was last saved while it MOVED (crash or power cut?): the turn "
+              "count cannot be trusted -> UNHOMED. Node stopped: tools/leadscrew_set.py " + m.cfg->name +
+              " <mm>, or retract it and run prismatic_set_zero");
+        p->st.homed = false;
+        p->recheck_theta = NAN;
+        m.frame_offset = 0.0;
+        bumpPrismatic(*p, Clock::now());   // the file says UNHOMED too
+      } else if (p->st.homed) {
         const double k = std::round((p->st.theta_abs - m.cont) / kTwoPi);
         const double theta = m.cont + kTwoPi * k;
         if (std::abs(theta - p->st.theta_abs) > 0.6) {
@@ -1932,7 +1955,19 @@ void Controller::bookkeepPrismatic(TimePoint now) {
     if (!p.st.homed) continue;
     const double moved = std::abs(p.st.theta_abs - p.last_bump_theta);
     const bool still = std::abs(m.fb.velocity) < 0.05;
-    if (moved > 0.02 && (still || ms(now, p.last_bump) > 1000.0)) bumpPrismatic(p, now);
+    // "moving" for the save file: the node drives it, or it turns clearly faster than the
+    // ~0.15 rad/s noise of a still RS00. Hysteresis so noise cannot flap it.
+    const bool driven = p.v_cmd_mm_s != 0.0 || std::abs(m.fb.velocity) > 0.5;
+    const bool calm = p.v_cmd_mm_s == 0.0 && std::abs(m.fb.velocity) < 0.3;
+    if (p.st.still && driven) {          // started moving: say so in the file at once
+      p.st.still = false;
+      bumpPrismatic(p, now);
+    } else if (!p.st.still && calm) {    // stopped: save the final position as trusted
+      p.st.still = true;
+      bumpPrismatic(p, now);
+    } else if (moved > 0.02 && (still || ms(now, p.last_bump) > 1000.0)) {
+      bumpPrismatic(p, now);
+    }
   }
 }
 

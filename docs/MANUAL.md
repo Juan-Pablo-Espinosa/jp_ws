@@ -111,7 +111,7 @@ Right leg on `can0` (the left leg is ids 1-8 on `can1`, same order, not plugged 
 | 12 | `right_upperleg_prismatic` | RS00 | 17 N·m | leadscrew, 8 mm/turn | 0 … 85 mm |
 | 13 | `right_knee_pitch` | RS04 | 120 N·m | revolute | −99.5° … +0.5° |
 | 14 | `right_lowerleg_prismatic` | RS00 | 17 N·m | leadscrew, 8 mm/turn | 0 … 85 mm |
-| 15, 16 | right ankle (2 motors → pitch + roll) | RS02 | 17 N·m | parallel linkage | not enabled yet |
+| 15, 16 | right ankle (2 motors → pitch + roll) | RS02 | 17 N·m | parallel linkage | enabled 2026-12-06; per-motor limits (RL_TRAINING_NOTES §2) |
 
 **Directions** follow the simulator/URDF, seen from the robot:
 
@@ -306,7 +306,11 @@ The upper and lower leg lengths are set by leadscrews driven by RS00 motors:
   - Measured drag: upper 0.67-0.84 N·m, lower about 0.5 N·m.
   - Below about 1.37 N·m the upper screw stalls at speed; 0.4 N·m jammed them.
   - With an 8 mm lead, 1 N·m pushes up to about 785 N: treat them with respect.
-- **Memory**: the multi-turn position is saved atomically to `state/prismatic_state.yaml` whenever it changes. At boot, saved turns + the motor's angle give the position back. If they don't match (screw moved by hand while off), the screw becomes UNHOMED and refuses to move.
+- **Memory**: the multi-turn position is saved atomically to `state/prismatic_state.yaml` whenever it changes. At boot, saved turns + the motor's angle give the position back (the motor's angle always wins inside a turn; the saved number only picks the turn).
+  - Saved positions are marked **still** or **moving**. The file says "moving" as soon as a move starts. If the last save was taken while moving (the node or the power stopped mid-move), the turn count may be whole turns off: the screw starts **UNHOMED** (2026-12-06).
+  - If the saved and real angles don't match by more than 0.6 rad (screw turned while off): **UNHOMED**.
+  - UNHOMED refuses to move. Fix: `tools/leadscrew_set.py <screw> <mm>` (type its measured position; the node takes the nearest turn) or retract + `prismatic-zero` (COMMANDS §10).
+  - The screw is not back-drivable (bench): it does not slide under load while off. A limit switch at the retracted end (homing at every start) is still planned before walking.
 - **Guards**:
   - **Slower than asked** ("overloaded"): the reference waits for the screw.
   - **Not moving for 1 s while pushing** ("jammed"): it holds and stops pushing, then retries.
@@ -539,12 +543,13 @@ cd ~/jp_ws && scripts/check_all.sh && source install/setup.bash
 ip -s -d link show can0 ; systemctl is-active nova-can-watchdog
 ps aux | grep -E "nova_control|gr0x" | grep -v grep
 # 2. bench configs fresh (after any nova_robot.yaml edit)
-python3 tools/move.py make-config --leadscrews
+python3 tools/move.py make-config --leadscrews --ankle
 # 3. health monitor in its own terminal
 ros2 run nova_control nova_health --print
 # 4. node with the level you need (motor power ON first)
 ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/move_weak.yaml
-# 5. the tool (move.py / bench_check / characterize / traj_test)
+# 5. the tool (move.py / bench_check / characterize / traj_test / ankle_test / showcase):
+#    which level each one needs: docs/COMMANDS.md section 0
 # 6. end: tool 'off' (leg supported) → Ctrl+C the node → motor power off
 ```
 Write down the report paths and add a line to `docs/NOTEBOOK.md`.
@@ -655,6 +660,7 @@ Characterized 2026-12-02 (two runs; `state/readings/char_20261202-*`).
 | knee | 0.157-0.166 (largest 0.221) | 0.77-0.78 / 1.38-1.39 | 5.0-5.1 | 0.006° / 0.036 / 0.06 |
 | upper leadscrew | - | drag 0.67-0.84 (1-20 mm/s) | - | - |
 | lower leadscrew | - | drag 0.47-0.54 | - | - |
+| ankle (at the foot) | not measured | pitch 0.95 / roll 0.94 moving at 7 °/s (2026-12-06 sweep) | offset −0.17 / −0.02 | tracking median 0.4° / 0.2° |
 
 Viscous damping b ≈ 0 on every joint. Tracking at the policy level (traj_test): yaw lag
 85-90 ms, knee 95-140 ms, hip pitch 145-295 ms (gravity side slower).
@@ -696,7 +702,7 @@ src/nova_control/      src/nova_control_node.cpp · config/nova_robot.yaml · la
 src/nova_sim/          the simulator node + launch
 src/nova_ros2_control/ the ros2_control front-end
 tools/                 move · bench_check · characterize · traj_test · read_leg · check_bus · slow_test ·
-                       leadscrew_trim · nova_link (shared harness) · tests/
+                       leadscrew_trim · leadscrew_set · ankle_explore · ankle_test · showcase · nova_link (shared harness) · tests/
 scripts/               check_all.sh · sim_smoke.sh
 docs/                  MANUAL (this) · COMMANDS · ARCHITECTURE · TASKS · NOTEBOOK · BENCH_TESTS · research/
 learning/              the course (lessons, exercises, quiz)

@@ -5,10 +5,18 @@ adds an entry at the end of a session and keeps **What is left** true. Rules: `C
 
 ---
 
-## Next bench session (JP)
+## Next bench session (JP): showcase for photos / video
 
-The right ankle is done and enabled (2026-12-06, see the diary). Next: the list below (tuning,
-then the steps toward locomotion).
+New configs first (the leadscrews AND the ankle powered), leg hanging free, clear of the stand:
+```bash
+cd ~/jp_ws && source install/setup.bash
+python3 tools/move.py make-config --leadscrews --ankle
+ros2 launch nova_control nova_control.launch.py config_file:=$HOME/jp_ws/state/move_policy.yaml
+python3 tools/showcase.py --size 0.5          # first run: half size, watch the clearances
+python3 tools/showcase.py                     # full show, ~2.5 min
+python3 tools/showcase.py --parts poses --hold 2   # just the poses, held 2 s each for photos
+python3 tools/showcase.py --parts walk        # only the walking, e.g. for a video clip
+```
 
 ---
 
@@ -44,7 +52,10 @@ Legend: [JP] needs JP on the robot · [code] code work · [policy] for whoever t
    like the sim (kp 150, kd 4.81 / 1.645). The limit brake does NOT cover the ankle (the
    per-motor clamp + motor-range DAMP fault do).
 9. [hw][code] **Exact zeros**: a jig or repeatable procedure, then `novactl calibrate`.
-10. [JP] **Real-time setup** on the Pi (README "Real-time setup") and check `/diagnostics`.
+10. [JP] **Real-time setup** on the Pi: README §15 step 5 (permission for real-time priority + locked
+    memory, log out/in), then `/diagnostics` must show `realtime: yes`. Then measure (task R5):
+    `cyclictest` + the node's wake-up lateness on the stock kernel; only if the worst case is bad,
+    the real-time kernel + isolated cores. Numbers go in this notebook.
 11. [JP][code] **Left leg**: plug in, can1, measure ranges, directions (leadscrews still `cw`
     unverified), calibrate.
 12. [policy][code] **Policy link**: the Jetson copies the observation stamp into the action;
@@ -52,7 +63,9 @@ Legend: [JP] needs JP on the robot · [code] code work · [policy] for whoever t
     (IMU from the sensors node).
 13. [code] **Fall detection** (TASKS R2), a **fault-injection soak test** (motor dropout, policy stop,
     bus errors), first policy runs in a harness.
-14. [hw][code] **Leadscrew limit switches** (one NC switch per limb at the retracted end).
+14. [hw][code] **Leadscrew limit switches** (one NC switch per limb at the retracted end): home at
+    every start, before walking. ✓ Meanwhile (2026-12-06): a save taken while the screw MOVED is not
+    trusted at the next start (UNHOMED), and `tools/leadscrew_set.py` sets an UNHOMED screw by hand.
 15. [JP] Verify everything marked VERIFY in `nova_robot.yaml` (temperatures, ankle signs ...).
 
 ### C. "Industrial grade" gaps (what a product would still need)
@@ -164,6 +177,56 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
 ---
 
 ## Diary
+
+### 2026-12-06 evening (Claude): docs, leadscrew safety
+
+- **COMMANDS rewritten** (JP: "easier to understand"): §0 "which config for which tool" (node
+  level + make-config flags + leg state per tool); every tool as a card: does / needs / run /
+  arguments / how to change it / output. README status + day-to-day, MANUAL ankle row, bench
+  session, file map, measured numbers (ankle friction) updated. Links checked: 0 broken.
+- **Leadscrew saved-while-moving (JP's concern):** `PrismaticState` gains `still` and `manual`
+  (old files: still=true, manual=false, so today's file keeps working). The file says "moving" as
+  soon as the node drives a screw (or it turns > 0.5 rad/s), "still" again when it stops
+  (v_cmd 0, < 0.3 rad/s: hysteresis over the ~0.15 rad/s noise). A start from a "moving" save ->
+  UNHOMED with a message saying what to do. `manual` (from the new `tools/leadscrew_set.py`) -> the
+  next start takes the motor turn nearest to the typed mm (up to 4 mm off), prints typed vs real,
+  then clears the flag. Note from the code: the screw is NOT back-drivable (bench), so it does not
+  slide while off; the risk was only a crash / power cut mid-move.
+- Tests: 4 new C++ (moving save -> UNHOMED, still save trusted, hand-set picks the nearest turn
+  incl. 2 mm and -2.5 mm off, file round trip + old files) -> 89 pass; 4 new tool tests -> 81 pass;
+  sim smoke ALL PASS. Clean env.
+- Flake: `sim_supervisor.sh` failed once ("health OK again") because the test's fake operator
+  heartbeat came 0.34 s late (limit 0.30) while the Pi was busy building; the supervisor tripped
+  correctly. Re-run alone: 8/8. If it repeats, give the test heartbeat more margin.
+- NOT on the robot yet. First start after the update: the leadscrew lines should still say HOMED
+  (the old file counts as still).
+
+### 2026-12-06 later (Claude): showcase tool
+
+- JP wants photos / video before the next safety work. New `tools/showcase.py`: plays the
+  policy's role (50 Hz actions) with a pre-planned show: grow / shrink, stepping in the air,
+  stepping while growing, high knee, kick, back swing, side lift, hip twist, ankle circles, home.
+  The plan is checked before anything moves: every target inside the node's limits (ankle per
+  motor), joint speeds under 80 % of the level's ramp and 50 % of the over-speed fault,
+  leadscrews never past 75 mm, no jumps. Slower levels stretch the step period automatically
+  (policy 1.7 s, strong 3.4 s, medium 6.3 s).
+- The plan check caught a real bug on its first run (a late-bound loop variable made the walk
+  end with the hip 17 deg off its pose): fixed before it ever reached a node.
+- Simulator (clean env, domain 77): full show COMPLETED on move_policy.yaml (92 s) and
+  move_strong.yaml (125 s), no faults. Hips trail the target by up to ~15-21 deg at speed: that is
+  the policy gains' PD lag (kd/kp 0.24 s hip pitch, 0.38 s hip roll) + gravity sag, the same as
+  the real knee's traj_test on 12-03 (lag 120 ms). So on the leg the swings look a bit smaller than
+  planned. NOT run on the leg yet.
+- 9 new tool tests (75 total pass). Decided with JP: leadscrew "still at save" flag + a manual
+  set-position tool next (What is left #14), then fall detection with a fake IMU and the
+  fault-injection soak. RT setup spelled out in #10. JP trains the policy himself; teammates get
+  non-critical add-on tasks that Claude reviews.
+- JP liked it; asked for a bigger, exaggerated walk, more growing, more poses. Now: thigh swing
+  +-31 deg (was 17), knee lift 57 deg, swing = 60 % of the step; grow 70 mm (planner cap 75);
+  the policy level may use 55 % of the 6 rad/s over-speed fault (no ramp there; the real knee did
+  3.1 rad/s on 12-03), so the step stays 1.7 s. 'tricks' -> 'poses': + karate kick, arabesque,
+  flamingo, hurdle, figure 4, leg circles, tall (leg out + grow to the max), foot wave, march;
+  --hold for photos. Simulator: COMPLETED 162 s on move_policy.yaml, no faults; 77 tool tests.
 
 ### 2026-12-06 (JP on the leg, Claude reading the reports)
 

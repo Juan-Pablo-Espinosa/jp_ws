@@ -211,6 +211,15 @@ struct PrismaticState {
   double theta_abs = 0.0;   // multi-turn motor angle (rad, motor frame, relative to motor zero)
   double zero_theta = 0.0;  // theta_abs that corresponds to 0 mm
   bool homed = false;
+  // false = the last save was taken while the screw MOVED (the node was driving it or it turned
+  // faster than noise). A crash / power cut right then leaves a stale theta_abs that may be whole
+  // turns off, so the next start does not trust it: UNHOMED (JP 2026-12-06). Missing in old
+  // files -> true.
+  bool still = true;
+  // true = theta_abs was typed by hand (tools/leadscrew_set.py). The next start takes the motor
+  // turn NEAREST to it (up to half a turn = 4 mm off) instead of the usual 0.6 rad check, then
+  // clears the flag: the typed mm only picks the turn, the motor gives the exact position.
+  bool manual = false;
 };
 std::map<std::string, PrismaticState> loadPrismaticStates(const std::string& path);
 bool savePrismaticStates(const std::string& path, const std::map<std::string, PrismaticState>& s,

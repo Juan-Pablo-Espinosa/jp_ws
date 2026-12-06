@@ -559,6 +559,8 @@ std::map<std::string, PrismaticState> loadPrismaticStates(const std::string& pat
       s.theta_abs = kv.second["theta_abs"].as<double>();
       s.zero_theta = kv.second["zero_theta"].as<double>();
       s.homed = kv.second["homed"].as<bool>();
+      if (kv.second["still"]) s.still = kv.second["still"].as<bool>();
+      if (kv.second["manual"]) s.manual = kv.second["manual"].as<bool>();
       if (std::isfinite(s.theta_abs) && std::isfinite(s.zero_theta)) out[kv.first.as<std::string>()] = s;
     } catch (const std::exception&) {
     }
@@ -571,11 +573,13 @@ bool savePrismaticStates(const std::string& path, const std::map<std::string, Pr
   std::ostringstream o;
   o << "# NOVA prismatic (leadscrew) positions. Written automatically - do not edit while running.\n"
     << "# theta_abs: multi-turn motor angle [rad]; zero_theta: angle at 0 mm.\n"
+    << "# still: false = saved while moving (not trusted at the next start); manual: set by hand.\n"
     << "prismatic:\n";
   o << std::setprecision(10);
   for (const auto& [name, st] : s) {
     o << "  " << name << ": {theta_abs: " << st.theta_abs << ", zero_theta: " << st.zero_theta
-      << ", homed: " << (st.homed ? "true" : "false") << "}\n";
+      << ", homed: " << (st.homed ? "true" : "false") << ", still: " << (st.still ? "true" : "false")
+      << ", manual: " << (st.manual ? "true" : "false") << "}\n";
   }
   return atomicWriteFile(path, o.str(), err);
 }

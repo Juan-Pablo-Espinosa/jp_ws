@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 
 #include "fake_bus.hpp"
 #include "nova_motor_core/controller.hpp"
@@ -492,6 +493,121 @@ TEST(Controller, PrismaticBogusFirstReadingAfterPowerCutIsRechecked) {
   r.run(20);
   EXPECT_TRUE(r.joint(P).valid) << r.ctl->snapshot().last_event;
   EXPECT_NEAR(r.joint(P).position, 3.5, 0.2);
+}
+
+namespace {
+void powerCycle(Rig& r) {
+  r.ctl->stopAllMotors();
+  for (uint8_t id = 9; id <= 16; ++id) r.right.motor(id).powerOn();  // frame back to 0..2pi
+  for (uint8_t id = 1; id <= 8; ++id) r.left.motor(id).powerOn();
+}
+const MotorConfig& motorCfg(const Rig& r, const std::string& name) {
+  for (const auto& m : r.cfg.motors)
+    if (m.name == name) return m;
+  throw std::runtime_error(name);
+}
+}  // namespace
+
+TEST(Controller, PrismaticSavedWhileMovingIsNotTrustedAtTheNextStart) {
+  // JP 2026-12-06: a crash / power cut during a leadscrew move leaves a stale saved angle that may
+  // be whole turns off -> the next start must not guess: UNHOMED.
+  Rig r;
+  r.toStandby();
+  const std::string P = "right_upperleg_prismatic";
+  ASSERT_TRUE(r.cmd(Command::PrismaticSetZero, {P}).ok);
+  ASSERT_TRUE(r.ctl->snapshot().prismatic.at(P).still);
+  for (int i = 0; i < 200; ++i) {   // 1 s into a 40 mm move
+    if (i % 4 == 0) r.act(P, 40.0);
+    r.run(1);
+  }
+  const auto moving = r.ctl->snapshot().prismatic;
+  ASSERT_FALSE(moving.at(P).still);           // the save file says "moving" during the move
+  for (int i = 0; i < 200 * 6; ++i) {
+    if (i % 4 == 0) r.act(P, 40.0);
+    r.run(1);
+  }
+  ASSERT_NEAR(r.joint(P).position, 40.0, 0.2);
+  EXPECT_TRUE(r.ctl->snapshot().prismatic.at(P).still);   // stopped: trusted again
+
+  // restart from the state saved mid-move
+  powerCycle(r);
+  r.make({}, moving);
+  r.run(20);
+  EXPECT_FALSE(r.joint(P).valid);
+  EXPECT_FALSE(r.ctl->snapshot().prismatic.at(P).homed);
+}
+
+TEST(Controller, PrismaticStateSavedStillAfterAMoveIsTrusted) {
+  Rig r;
+  r.toStandby();
+  const std::string P = "right_lowerleg_prismatic";
+  ASSERT_TRUE(r.cmd(Command::PrismaticSetZero, {P}).ok);
+  for (int i = 0; i < 200 * 8; ++i) {
+    if (i % 4 == 0) r.act(P, 30.0);
+    r.run(1);
+  }
+  const auto st = r.ctl->snapshot().prismatic;
+  ASSERT_TRUE(st.at(P).still);
+  powerCycle(r);
+  r.make({}, st);
+  r.run(20);
+  ASSERT_TRUE(r.joint(P).valid);
+  EXPECT_NEAR(r.joint(P).position, 30.0, 0.2);
+}
+
+TEST(Controller, PrismaticPositionSetByHandPicksTheNearestTurn) {
+  // tools/leadscrew_set.py: JP measures ~26 mm with a ruler; the screw is really at 24 mm. 2 mm =
+  // 1.57 rad is too far for the normal 0.6 rad check, but it picks the right turn; the motor's
+  // angle gives the exact position.
+  Rig r;
+  r.toStandby();
+  const std::string P = "right_upperleg_prismatic";
+  ASSERT_TRUE(r.cmd(Command::PrismaticSetZero, {P}).ok);
+  for (int i = 0; i < 200 * 8; ++i) {
+    if (i % 4 == 0) r.act(P, 24.0);
+    r.run(1);
+  }
+  ASSERT_NEAR(r.joint(P).position, 24.0, 0.1);
+  auto st = r.ctl->snapshot().prismatic;
+  const auto& mc = motorCfg(r, P);
+  for (const double typed : {26.0, 21.5}) {      // up to half a turn (4 mm) either way
+    auto s = st;
+    s.at(P).theta_abs = s.at(P).zero_theta + mc.sign * typed / mc.prismatic.lead_mm * 2 * M_PI;
+    s.at(P).manual = true;
+    s.at(P).still = true;
+    powerCycle(r);
+    r.make({}, s);
+    r.run(20);
+    ASSERT_TRUE(r.joint(P).valid) << typed;
+    EXPECT_NEAR(r.joint(P).position, 24.0, 0.1) << typed;
+    EXPECT_FALSE(r.ctl->snapshot().prismatic.at(P).manual);   // used once, then cleared
+  }
+  // the same 26 mm WITHOUT the manual flag: too far for the normal check -> UNHOMED
+  auto s = st;
+  s.at(P).theta_abs = s.at(P).zero_theta + mc.sign * 26.0 / mc.prismatic.lead_mm * 2 * M_PI;
+  powerCycle(r);
+  r.make({}, s);
+  r.run(20);
+  EXPECT_FALSE(r.joint(P).valid);
+}
+
+TEST(Config, PrismaticStateFileKeepsStillAndManualAndReadsOldFiles) {
+  const std::string dir = ::testing::TempDir();
+  const std::string path = dir + "/nova_pris_test.yaml";
+  std::map<std::string, PrismaticState> s;
+  s["a"] = PrismaticState{1.5, 0.5, true, false, true};
+  std::string err;
+  ASSERT_TRUE(savePrismaticStates(path, s, err)) << err;
+  auto back = loadPrismaticStates(path);
+  EXPECT_FALSE(back.at("a").still);
+  EXPECT_TRUE(back.at("a").manual);
+  {   // a file from before 2026-12-06 (no still / manual): trusted, not manual
+    std::ofstream f(path);
+    f << "prismatic:\n  a: {theta_abs: 1.5, zero_theta: 0.5, homed: true}\n";
+  }
+  back = loadPrismaticStates(path);
+  EXPECT_TRUE(back.at("a").still);
+  EXPECT_FALSE(back.at("a").manual);
 }
 
 TEST(Controller, StuckCanTxIsReportedWithTheFix) {
