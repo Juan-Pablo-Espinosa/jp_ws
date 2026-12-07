@@ -75,19 +75,25 @@ system; use Part II when you are at the robot; look things up in Part III.
 
 ## 1. The robot and its computers
 
-```
-                      Jetson (VLA, LLM, vision: heavy, NOT real-time)
-                         │  high-level commands only (walk velocity, mode, arm goals)
-          ┌──────────────┴──────────────────────┐
-          ▼                                     ▼
-  LOWER-BODY Pi 5                         UPPER-BODY Pi 5
-  nova_control  ns /nova                  nova_control  ns /nova/upper
-  200 Hz, owns the legs' safety           200 Hz, owns the arms' safety
-  IMU x2 + foot contacts (planned)        arm policy (planned)
-  leg policy .onnx 50 Hz (planned) ◀────  arm state over wired Ethernet (planned)
-  PiCAN FD Duo                            PiCAN FD Duo (its own)
-   ├─ can0: right leg, ids 9-16            ├─ can0: right arm
-   └─ can1: left leg,  ids 1-8             └─ can1: left arm   (arm ids 17+)
+```mermaid
+flowchart TB
+  J["Jetson<br/>vision, language: NOT real-time"]
+  subgraph LP["Lower-body Pi 5 · namespace /nova"]
+    S["sensors node<br/>IMU, foot contacts (planned, S1)"]
+    P["leg policy .onnx<br/>50 Hz (planned)"]
+    C["nova_control<br/>200 Hz, owns the legs' safety"]
+  end
+  subgraph UP["Upper-body Pi 5 · namespace /nova/upper"]
+    CU["nova_control<br/>200 Hz, owns the arms' safety"]
+  end
+  J -- "walk velocity, mode" --> P
+  J -- "arm goals" --> CU
+  S -- "IMU" --> P
+  S -- "IMU (fall detection)" --> C
+  C -- "joints, mode" --> P
+  P -- "joint targets" --> C
+  C -- "can0: right leg, ids 9-16<br/>can1: left leg, ids 1-8" --> LM[("16 leg motors")]
+  CU -- "can0 / can1: arms, ids 17+" --> AM[("arm motors")]
 ```
 
 **2 Pis, 2 control nodes, 4 CAN buses.** Each Pi calls its own buses `can0`/`can1`; they are
@@ -170,23 +176,29 @@ What this means in practice:
 | `tools/` | Python bench tools | yes |
 
 **Why the core has no ROS:**
-- It is unit-tested against simulated motors in milliseconds (81 C++ tests).
+- It is unit-tested against simulated motors in milliseconds (100 C++ tests).
 - Every front-end (the node, ros2_control, the simulator) runs the exact same safety code.
 
-**Inside the node, three threads:**
-```
-executor thread   : /nova/actions, services  ──▶ inbox (lock-free hand-off)
-control thread    : 200 Hz, SCHED_FIFO (when permitted), pinned to core 3
-                    every 5 ms:
-                      1. read every CAN frame, decode feedback
-                      2. CAN watchdog: is anything going out? why not?
-                      3. operator requests (enable, arm, damp, …)
-                      4. safety checks (lost feedback, faults, temperature, range, over-speed, …)
-                      5. mode logic (soft start, standby, active, damp)
-                      6. targets: clamp/ramp (bench) or passthrough (policy) → soft stop → limit brake
-                         leadscrews: position loop on the Pi, speed loop in the motor
-                      7. MIT frames out
-publish thread    : /nova/observations every tick, /diagnostics 1 Hz, black box, leadscrew state to disk
+**Inside the node: the threads and one control tick:**
+```mermaid
+flowchart LR
+  A["/nova/actions<br/>/nova/control/* services"] --> EX["executor threads"]
+  IMU["/nova/observations<br/>source sensors (IMU)"] --> FD["fall detector<br/>(own callback group)"]
+  subgraph CT["control thread · 200 Hz · SCHED_FIFO · pinned to core 3"]
+    direction TB
+    t1["read every CAN frame, decode feedback"] --> t2["CAN watchdog: is anything going out?"]
+    t2 --> t3["operator requests: enable, arm, damp ..."] --> t4["safety checks: lost feedback, faults,<br/>temperature, range, over-speed"]
+    t4 --> t5["mode logic: soft start, standby, active, damp"]
+    t5 --> t6["targets: clamp + ramp (bench) or passthrough (policy)<br/>→ soft stop → limit brake · leadscrew position loop"]
+    t6 --> t7["MIT frames out"]
+  end
+  EX -- "inbox (never waits)" --> CT
+  FD -- "externalFault" --> CT
+  t7 --> CAN[("CAN bus → motors")]
+  CT -- "snapshot" --> PT["publish thread"]
+  PT --> O["/nova/observations every tick<br/>/joint_states · /diagnostics 1 Hz"]
+  PT --> F["state/prismatic_state.yaml"]
+  CT -- "on a fault" --> BB["black-box thread<br/>state/blackbox/*.csv"]
 ```
 
 **Topics and services** (lower body; the upper body uses the same names under `/nova/upper`):
@@ -204,15 +216,25 @@ publish thread    : /nova/observations every tick, /diagnostics 1 Hz, black box,
 
 ## 5. Modes: the state machine
 
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> DISABLED
+  DISABLED --> ENABLING: enable
+  DAMP --> ENABLING: enable
+  ENABLING --> SOFT_START: caps written and read back
+  SOFT_START --> STANDBY: default pose reached
+  STANDBY --> ACTIVE: arm
+  ACTIVE --> STANDBY: disarm
+  ENABLING --> DAMP: fault
+  SOFT_START --> DAMP: fault, damp, e-stop
+  STANDBY --> DAMP: fault, damp, e-stop
+  ACTIVE --> DAMP: fault, no actions 100 ms, fall, e-stop
+  DAMP --> DISABLED: disable, or 3 s after an e-stop
+  STANDBY --> DISABLED: disable
+  ACTIVE --> DISABLED: disable
 ```
-DISABLED ──enable──▶ ENABLING ──▶ SOFT_START ──▶ STANDBY ──arm──▶ ACTIVE
-   ▲                  (caps written,   (slowly to the     ▲  ◀─disarm──  │
-   │                   read back,       default pose,     │             │
-   │                   motors enabled)  ≤ 0.1 rad/s)      │             │
-   └─────────────────────── disable ──────────────────────┘             │
-any fault / e-stop / no actions for 100 ms ───────────────▶ DAMP ◀──────┘
-DAMP ── only an operator (enable or disable) ──▶ out
-```
+Any mode → DISABLED on `disable`, and when **all** motors go silent (power cut / hardware e-stop).
 
 | mode | motors | what it does |
 |---|---|---|
@@ -229,6 +251,25 @@ clear themselves into motion. Auto-revive only re-enables a *faulted* motor **in
 ## 6. Every safety layer
 
 From the outermost (hardware) to the innermost. **Each has a test or a tool guard.**
+
+```mermaid
+flowchart LR
+  subgraph fast["inside nova_control · checked every 5 ms"]
+    W1["no new targets for 100 ms<br/>(ACTIVE)"]
+    W2["motor silent 50 ms, fault bits,<br/>too hot, out of range, over-speed"]
+    W3["fall: base tilt over 60° for 0.1 s"]
+  end
+  subgraph slow["outside · about 1 s"]
+    H["nova_health<br/>reports only"] --> SV["nova_supervisor<br/>can only call damp"]
+    HB["heartbeats: operator OK,<br/>Jetson, policy ..."] --> SV
+  end
+  OP["operator: novactl damp / estop"]
+  W1 & W2 & W3 --> D(["DAMP<br/>motors soft, leg sinks slowly,<br/>only the operator leaves it"])
+  SV --> D
+  OP --> D
+  M["each motor: no CAN frame for 200 ms"] --> L(["that motor goes limp by itself"])
+  E["hardware e-stop button"] --> PC(["motor power cut,<br/>no software involved"])
+```
 
 | layer | triggers on | does | where |
 |---|---|---|---|
@@ -257,6 +298,20 @@ From the outermost (hardware) to the innermost. **Each has a test or a tool guar
 | health monitor | anything unhealthy anywhere | one robot-wide ERROR on `/nova/health` (reports, never commands) | §12 |
 | supervisor | health ERROR > 1 s, health silent, a heartbeat silent (operator, Jetson…) | DAMP (its only power); blocks re-enabling while it lasts | §12 |
 | bench tool guards | unsafe config (full strength, stale, steps on the policy level) | the tool refuses to run | `tools/` |
+
+**Fall detection** (2026-12-06, `fall.cpp`, `safety.fall` in the config):
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> ARMED
+  ARMED --> OVER: tilt above 60°
+  OVER --> ARMED: back below 60° within 0.1 s
+  OVER --> FALLEN: 0.1 s above → fault → DAMP (once)
+  FALLEN --> ARMED: upright (below 50°) for 1 s
+```
+Invalid IMU samples (imu_valid false, bad quaternion, free fall) restart the timers and never
+decide anything. No IMU = nothing happens. In DISABLED it only logs. Test without the IMU:
+`tools/fake_imu.py`, `scripts/sim_fall.sh`.
 
 ## 7. Configuration files
 
@@ -300,6 +355,21 @@ Example, hip yaw: zero 177.43°, `cw` (sign −1), range [81.43, 273.43] → lim
 The upper and lower leg lengths are set by leadscrews driven by RS00 motors:
 - 8 mm per turn, 0-85 mm (≈ 10.6 turns).
 - Not back-drivable: they keep their position when powered off.
+
+**What happens to each leadscrew when the node starts:**
+```mermaid
+flowchart TD
+  S["node starts: reads state/prismatic_state.yaml"] --> Z{"ever zeroed<br/>and homed?"}
+  Z -- no --> U["UNHOMED: refuses to move"]
+  Z -- yes --> M{"position typed by hand?<br/>(leadscrew_set.py)"}
+  M -- yes --> N["takes the motor turn nearest to the typed mm,<br/>prints typed vs real, clears the flag → HOMED"]
+  M -- no --> V{"last save taken<br/>while still?"}
+  V -- "no: it was moving<br/>(crash / power cut)" --> U
+  V -- yes --> C{"saved angle and motor angle<br/>agree within 0.6 rad?"}
+  C -- yes --> H["HOMED: saved turn + the motor's own angle"]
+  C -- "no: turned while off" --> U
+  U --> FIX["fix (node stopped): leadscrew_set.py screw mm<br/>or retract fully + novactl prismatic-zero"]
+```
 
 - **Control**: a position loop on the Pi and a speed loop in the motor (MIT kp = 0). This works for any number of turns.
 - **Speed**: capped at 35 mm/s in the main config and 5 / 15 / 30 mm/s for weak / medium / strong. Always 2 mm/s within 3 mm of either end. Acceleration ≤ 100 mm/s².
@@ -398,6 +468,17 @@ fight it.
 ros2 run nova_control nova_health --print
 ros2 run nova_control nova_health --ros-args -p instances:="['/nova','/nova/upper']" -p expect_sensors:=true
 ros2 topic echo /nova/health
+```
+
+```mermaid
+flowchart LR
+  N1["/nova/observations<br/>(every control node)"] --> H["nova_health<br/>2 Hz · reports only"]
+  SN["sensors node<br/>(expect_sensors)"] --> H
+  PI["the Pi: under-voltage, CPU temperature,<br/>disk, CAN REBOOT NEEDED"] --> H
+  H -- "/nova/health: OK / WARN / ERROR" --> SV["nova_supervisor"]
+  H --> DG["/diagnostics → rqt_robot_monitor"]
+  HB["heartbeats (std_msgs/Header)<br/>/operator/ok, /jetson/heartbeat ..."] --> SV
+  SV -- "ERROR over 1 s · health silent 2 s ·<br/>a heartbeat silent" --> DA(["/nova/control/damp"])
 ```
 
 | watches | ERROR when | WARN when |

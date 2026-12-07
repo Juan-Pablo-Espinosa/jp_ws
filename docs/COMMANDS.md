@@ -43,6 +43,17 @@ Almost every tool needs **the node running** in one terminal, with a **bench con
 
 Each run writes four levels: `state/move_{weak,medium,strong,policy}.yaml` (section 3).
 
+```mermaid
+flowchart TD
+  Q{"what are you doing?"}
+  Q -- "reading motors, checking the bus,<br/>setting a leadscrew by hand" --> STOP["node STOPPED<br/>read_leg · check_bus · ankle_explore<br/>leadscrew_set · leadscrew_trim"]
+  Q -- "moving joints by hand,<br/>checking each joint" --> WMS["weak → medium → strong<br/>move.py · bench_check.py"]
+  Q -- "measuring friction / inertia" --> ST["strong<br/>characterize.py"]
+  Q -- "fast moves like the policy" --> PO["policy<br/>traj_test.py · showcase.py"]
+  Q -- "ankle sign test" --> AT["ankle_test.yaml<br/>(ankle_test.py make-config)"]
+  WMS & ST & PO --> MC["first: move.py make-config<br/>+ --leadscrews / --ankle for those motors"]
+```
+
 | tool | node config | make-config flags | leg |
 |---|---|---|---|
 | `move.py` (by hand) | weak / medium / strong (**not** policy) | any | supported |

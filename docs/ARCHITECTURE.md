@@ -5,21 +5,25 @@ first pull request. Details of every number: `docs/REFERENCE.md` and `docs/MANUA
 
 ## 1. The robot, computer by computer
 
-```
-                 Jetson  (VLA, LLM, vision - heavy, NOT real-time)
-                    │  high-level commands only (walk velocity, mode, arm goals)
-          ┌─────────┴──────────────────────────┐
-          ▼                                    ▼
-  Lower-body Pi 5                        Upper-body Pi 5
-  ─────────────────────────────          ─────────────────────────────
-  nova_control   ns /nova                nova_control   ns /nova/upper
-  (legs, 200 Hz, safety owner)           (arms, 200 Hz, safety owner)
-  IMU x2 + foot contacts (planned)       arm policy (planned)
-  leg policy .onnx (planned)  ◀──────────  arm joint state + targets, timestamped,
-  PiCAN FD Duo: can0 right, can1 left     over wired Ethernet (planned, ~1-2 ms)
-                                         its OWN PiCAN FD Duo: can0 right arm, can1 left arm
-          │ CAN FD (RobStride MIT mode)          │
-        16 leg motors (ids 1-16)              arm motors (ids 17+)
+```mermaid
+flowchart TB
+  J["Jetson<br/>vision, language: NOT real-time"]
+  subgraph LP["Lower-body Pi 5 · namespace /nova"]
+    S["sensors node<br/>IMU, foot contacts (planned, S1)"]
+    P["leg policy .onnx<br/>50 Hz (planned)"]
+    C["nova_control<br/>200 Hz, owns the legs' safety"]
+  end
+  subgraph UP["Upper-body Pi 5 · namespace /nova/upper"]
+    CU["nova_control<br/>200 Hz, owns the arms' safety"]
+  end
+  J -- "walk velocity, mode" --> P
+  J -- "arm goals" --> CU
+  S -- "IMU" --> P
+  S -- "IMU (fall detection)" --> C
+  C -- "joints, mode" --> P
+  P -- "joint targets" --> C
+  C -- "can0: right leg, ids 9-16<br/>can1: left leg, ids 1-8" --> LM[("16 leg motors")]
+  CU -- "can0 / can1: arms, ids 17+" --> AM[("arm motors")]
 ```
 
 **2 Pis, 2 nodes, 4 CAN buses.** Each Pi names its own buses can0/can1; they are physically
@@ -35,19 +39,25 @@ command a leg motor (and logs / tools never mix them up).
 
 ## 2. Inside one instance
 
-```
- tools / policy / Jetson                       nova_control node                       motors
- ───────────────────────          ─────────────────────────────────────────          ──────
- <ns>/actions  (Actions) ───────▶ executor thread ──▶ inbox ─┐
- <ns>/control/<service>  ───────▶ (enable, arm, damp, ...)   │
-                                                              ▼
-                                   control thread, 200 Hz, SCHED_FIFO:
-                                   nova::Controller (nova_motor_core, NO ROS)
-                                     read CAN -> decode -> safety checks -> mode logic
-                                     -> targets (soft stop, limit brake, ramps, leadscrew loop)
-                                     -> MIT frames ──────────────────────────────────▶ CAN
- <ns>/observations (Observation) ◀── publish thread (every tick), /diagnostics 1 Hz,
-                                     black box on faults, leadscrew state to disk
+```mermaid
+flowchart LR
+  A["/nova/actions<br/>/nova/control/* services"] --> EX["executor threads"]
+  IMU["/nova/observations<br/>source sensors (IMU)"] --> FD["fall detector<br/>(own callback group)"]
+  subgraph CT["control thread · 200 Hz · SCHED_FIFO · pinned to core 3"]
+    direction TB
+    t1["read every CAN frame, decode feedback"] --> t2["CAN watchdog: is anything going out?"]
+    t2 --> t3["operator requests: enable, arm, damp ..."] --> t4["safety checks: lost feedback, faults,<br/>temperature, range, over-speed"]
+    t4 --> t5["mode logic: soft start, standby, active, damp"]
+    t5 --> t6["targets: clamp + ramp (bench) or passthrough (policy)<br/>→ soft stop → limit brake · leadscrew position loop"]
+    t6 --> t7["MIT frames out"]
+  end
+  EX -- "inbox (never waits)" --> CT
+  FD -- "externalFault" --> CT
+  t7 --> CAN[("CAN bus → motors")]
+  CT -- "snapshot" --> PT["publish thread"]
+  PT --> O["/nova/observations every tick<br/>/joint_states · /diagnostics 1 Hz"]
+  PT --> F["state/prismatic_state.yaml"]
+  CT -- "on a fault" --> BB["black-box thread<br/>state/blackbox/*.csv"]
 ```
 
 | package | what | ROS? |
@@ -59,7 +69,7 @@ command a leg motor (and logs / tools never mix them up).
 | `nova_msgs` | Observation, Actions, JointNames | yes |
 | `tools/` | bench tools (Python): move, bench_check, characterize, traj_test, read_leg, ... | yes |
 
-Why the core has no ROS: it is unit-tested against simulated motors in milliseconds (72 tests),
+Why the core has no ROS: it is unit-tested against simulated motors in milliseconds (100 tests),
 and every front-end (node, ros2_control, simulator) runs the exact same safety code.
 
 ## 3. Interfaces (stable: change only with JP's review)

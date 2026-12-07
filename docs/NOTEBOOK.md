@@ -198,6 +198,11 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
 
 ### 2026-12-06 night (Claude): fall detection (R2) with a fake IMU
 
+- **Diagrams (Mermaid, drawn by GitHub and VS Code):** README (system, who can stop the robot,
+  modes), MANUAL (§1 computers, §4 threads + one tick, §5 modes, §6 stop layers + fall detection,
+  §9 leadscrew startup, §12 health/supervisor), ARCHITECTURE §1-2, COMMANDS §0 (which config).
+  To see them in VS Code: the extension `bierner.markdown-mermaid` (recommended in
+  `.vscode/extensions.json`). Written as text, not rendered on the Pi (no Node.js); check them on GitHub.
 - **Git:** JP's push failed through a dead VS Code login socket. The Pi's default SSH key
   (`~/.ssh/id_ed25519`, "robot-pi") is the **team deploy key for gr0x_robot_ws**: don't overwrite it.
   `jp_ws` now pushes with JP's own key `~/.ssh/id_ed25519_jp` (repo setting `core.sshCommand`). Pushed 9c1b023.

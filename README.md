@@ -37,17 +37,69 @@ Each node:
 
 ## 1. System overview
 
+```mermaid
+flowchart TB
+  J["Jetson<br/>vision, language: NOT real-time"]
+  subgraph LP["Lower-body Pi 5 · namespace /nova"]
+    S["sensors node<br/>IMU, foot contacts (planned, S1)"]
+    P["leg policy .onnx<br/>50 Hz (planned)"]
+    C["nova_control<br/>200 Hz, owns the legs' safety"]
+  end
+  subgraph UP["Upper-body Pi 5 · namespace /nova/upper"]
+    CU["nova_control<br/>200 Hz, owns the arms' safety"]
+  end
+  J -- "walk velocity, mode" --> P
+  J -- "arm goals" --> CU
+  S -- "IMU" --> P
+  S -- "IMU (fall detection)" --> C
+  C -- "joints, mode" --> P
+  P -- "joint targets" --> C
+  C -- "can0: right leg, ids 9-16<br/>can1: left leg, ids 1-8" --> LM[("16 leg motors")]
+  CU -- "can0 / can1: arms, ids 17+" --> AM[("arm motors")]
 ```
-           Jetson (vision / language: high-level commands only)
-                 │
-     ┌───────────┴───────────┐
-     ▼                       ▼
- LOWER-BODY Pi 5          UPPER-BODY Pi 5
- nova_control /nova       nova_control /nova/upper
- PiCAN FD Duo             PiCAN FD Duo
-  ├ can0 right leg 9-16    ├ can0 right arm (17+)
-  └ can1 left leg  1-8     └ can1 left arm
+
+**Who can stop the robot, fastest first** (details: [MANUAL §6](docs/MANUAL.md#6-every-safety-layer)):
+
+```mermaid
+flowchart LR
+  subgraph fast["inside nova_control · checked every 5 ms"]
+    W1["no new targets for 100 ms<br/>(ACTIVE)"]
+    W2["motor silent 50 ms, fault bits,<br/>too hot, out of range, over-speed"]
+    W3["fall: base tilt over 60° for 0.1 s"]
+  end
+  subgraph slow["outside · about 1 s"]
+    H["nova_health<br/>reports only"] --> SV["nova_supervisor<br/>can only call damp"]
+    HB["heartbeats: operator OK,<br/>Jetson, policy ..."] --> SV
+  end
+  OP["operator: novactl damp / estop"]
+  W1 & W2 & W3 --> D(["DAMP<br/>motors soft, leg sinks slowly,<br/>only the operator leaves it"])
+  SV --> D
+  OP --> D
+  M["each motor: no CAN frame for 200 ms"] --> L(["that motor goes limp by itself"])
+  E["hardware e-stop button"] --> PC(["motor power cut,<br/>no software involved"])
 ```
+
+**Modes** ([MANUAL §5](docs/MANUAL.md#5-modes-the-state-machine)):
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> DISABLED
+  DISABLED --> ENABLING: enable
+  DAMP --> ENABLING: enable
+  ENABLING --> SOFT_START: caps written and read back
+  SOFT_START --> STANDBY: default pose reached
+  STANDBY --> ACTIVE: arm
+  ACTIVE --> STANDBY: disarm
+  ENABLING --> DAMP: fault
+  SOFT_START --> DAMP: fault, damp, e-stop
+  STANDBY --> DAMP: fault, damp, e-stop
+  ACTIVE --> DAMP: fault, no actions 100 ms, fall, e-stop
+  DAMP --> DISABLED: disable, or 3 s after an e-stop
+  STANDBY --> DISABLED: disable
+  ACTIVE --> DISABLED: disable
+```
+Any mode → DISABLED on `disable`, and when **all** motors go silent (power cut / hardware e-stop).
 
 | package | what |
 |---|---|
