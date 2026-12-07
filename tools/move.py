@@ -48,6 +48,18 @@ NS = '/' + os.environ.get('NOVA_NS', '/nova').strip('/')
 MAIN = os.path.expanduser(os.environ.get('NOVA_CONFIG', os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), 'src', 'nova_control', 'config', 'nova_robot.yaml')))
 STATE = os.path.expanduser(os.environ.get('NOVA_STATE', '~/jp_ws/state'))
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def repo_path(path):
+    """A config path like ~/jp_ws/calibration/x.yaml; if this machine has no ~/jp_ws (CI, a checkout
+    elsewhere), the same file inside this repository. On the robot both are the same file."""
+    full = os.path.expanduser(path)
+    if not os.path.exists(full) and path.startswith('~/jp_ws/'):
+        alt = os.path.join(REPO, path[len('~/jp_ws/'):])
+        if os.path.exists(alt):
+            return alt
+    return full
 
 
 def topic(name):
@@ -215,7 +227,7 @@ def ankle_limits(c, ankle):
     out = dict(pitch=box['pitch'], roll=box['roll'], A=A, mlo=None, mhi=None)
     ranges = c.get('measured_ranges_deg') or {}
     try:
-        with open(os.path.expanduser(c['robot']['calibration_file'])) as f:
+        with open(repo_path(c['robot']['calibration_file'])) as f:
             zeros = (yaml.safe_load(f) or {}).get('zero_offsets') or {}
     except OSError:
         return out

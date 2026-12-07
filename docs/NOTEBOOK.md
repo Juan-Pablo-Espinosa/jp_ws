@@ -198,6 +198,11 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
 
 ### 2026-12-06 night (Claude): fall detection (R2) with a fake IMU
 
+- **CI was red since #8 (Dec 5).** The cause now: the GitHub container has no `~/jp_ws`, so
+  `move.ankle_limits` could not read `~/jp_ws/calibration/calibration.yaml` and fell back to the
+  config box; 2 ankle tool tests failed. Fix: `move.repo_path()` uses the repo's own copy when
+  `~/jp_ws` does not exist (on the robot it is the same file). Reproduced with an empty HOME, then
+  84/84. Logs on GitHub are admin-only: JP can open a failed run → the red step to read them.
 - **Diagrams (Mermaid, drawn by GitHub and VS Code):** README (system, who can stop the robot,
   modes), MANUAL (§1 computers, §4 threads + one tick, §5 modes, §6 stop layers + fall detection,
   §9 leadscrew startup, §12 health/supervisor), ARCHITECTURE §1-2, COMMANDS §0 (which config).
