@@ -5,6 +5,22 @@ adds an entry at the end of a session and keeps **What is left** true. Rules: `C
 
 ---
 
+## Start here (new Claude session, state at 2026-12-06 night)
+
+Everything is committed and pushed (de1b2dc); `check_all.sh --sim` passes. Read `CLAUDE.md` rules
+first. The agreed queue, in order (ask JP before starting each):
+1. **IMU watchdog in ACTIVE**: no valid IMU sample for ~50 ms while ACTIVE → DAMP (today ≥ 1 s via
+   health + supervisor). Proposed to JP, not yet approved.
+2. **Fault-injection soak test** in the simulator: motor dropout, policy stops, bus errors,
+   IMU loss, for a long run; every fault must end in DAMP with a black box.
+3. Small core items: R6 (read back canTimeout), R7 (fault-bit names), R10 (stale/repeated action
+   check with a sequence number or stamp age).
+4. Teammate tasks (non-critical, Claude reviews their work): R11 ONNX benchmark, R5 RT
+   measurements, S6 wear report, U7, R4.
+Waiting on JP / hardware: the zero tool, the left leg, the IMU (S1), the policy, the RT setup (#10).
+
+---
+
 ## Next bench session (JP): showcase for photos / video
 
 New configs first (the leadscrews AND the ankle powered), leg hanging free, clear of the stand:
@@ -77,8 +93,9 @@ Legend: [JP] needs JP on the robot · [code] code work · [policy] for whoever t
 18. [code] Watchdog between the node and systemd (sd_notify) so a hung node is restarted safely.
 19. [code] Config signing / versioning: the node logs the config hash; the policy should refuse
     a config it was not trained with.
-20. [code] Integration test in CI: build + unit tests + a scripted simulator run of
-    `bench_check`/`traj_test` on every commit (needs a GitHub Action or a script JP runs).
+20. [code] ✓ CI exists (`.github/workflows/ci.yml` runs `check_all.sh --sim`: build, unit tests,
+    tool tests, sim smoke, supervisor, fall). Left: a scripted simulator run of
+    `bench_check`/`traj_test` in it.
 
 ---
 
