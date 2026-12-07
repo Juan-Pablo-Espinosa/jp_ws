@@ -245,6 +245,17 @@ RobotConfig loadRobotConfig(const std::string& path) {
       opt<double>(s, "joint_velocity_limit", sf.joint_velocity_limit, "safety");
   sf.blackbox_seconds = opt<double>(s, "blackbox_seconds", sf.blackbox_seconds, "safety");
   sf.blackbox_post_s = opt<double>(s, "blackbox_post_s", sf.blackbox_post_s, "safety");
+  if (const YAML::Node f = s["fall"]) {
+    auto& fc = sf.fall;
+    fc.enabled = opt<bool>(f, "enabled", fc.enabled, "safety.fall");
+    fc.max_tilt_deg = opt<double>(f, "max_tilt_deg", fc.max_tilt_deg, "safety.fall");
+    fc.hold_s = opt<double>(f, "hold_s", fc.hold_s, "safety.fall");
+    fc.rearm_s = opt<double>(f, "rearm_s", fc.rearm_s, "safety.fall");
+    if (!(fc.max_tilt_deg >= 20.0 && fc.max_tilt_deg <= 85.0))
+      fail("safety.fall", "max_tilt_deg must be within 20..85");
+    if (!(fc.hold_s >= 0.0 && fc.hold_s <= 0.5)) fail("safety.fall", "hold_s must be within 0..0.5 s");
+    if (!(fc.rearm_s >= 0.1 && fc.rearm_s <= 10.0)) fail("safety.fall", "rearm_s must be within 0.1..10 s");
+  }
   if (sf.joint_velocity_limit < 0) fail("safety", "joint_velocity_limit must be >= 0 (0 = off)");
   if (sf.blackbox_seconds < 0.5 || sf.blackbox_seconds > 60)
     fail("safety", "blackbox_seconds must be within 0.5..60");

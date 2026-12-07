@@ -12,6 +12,7 @@
 // Topics
 //   sub  /nova/actions        nova_msgs/Actions       (best effort; any subset of joints)
 //   sub  /nova/estop          std_msgs/Bool           (true = latch software e-stop)
+//   sub  /nova/observations   nova_msgs/Observation   (only source "sensors": IMU -> fall detection)
 //   pub  /nova/observations   nova_msgs/Observation   (source "motors", every tick)
 //   pub  /joint_states        sensor_msgs/JointState  (for RViz / tools)
 //   pub  /diagnostics         diagnostic_msgs/DiagnosticArray (1 Hz)
@@ -35,6 +36,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <mutex>
+#include "nova_motor_core/fall.hpp"
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/bool.hpp>
@@ -138,6 +140,23 @@ class NovaControlNode : public rclcpp::Node {
           }
         },
         so);
+
+    // Fall detection: the IMU arrives from the sensors node on the same topic we publish to
+    // (source "sensors"); our own "motors" messages are skipped. Own callback group so a fast IMU
+    // never delays /nova/actions. A fall -> externalFault -> DAMP on the next tick.
+    fall_ = nova::FallDetector(cfg_.safety.fall);
+    if (cfg_.safety.fall.enabled) {
+      cb_fall_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+      rclcpp::SubscriptionOptions fo;
+      fo.callback_group = cb_fall_;
+      fall_sub_ = create_subscription<nova_msgs::msg::Observation>(
+          "observations", rclcpp::SensorDataQoS().keep_last(5),
+          [this](const nova_msgs::msg::Observation::SharedPtr m) { onSensors(*m); }, fo);
+      RCLCPP_INFO(get_logger(), "fall detection: tilt > %.0f deg for %.2f s -> DAMP (IMU from source \"sensors\")",
+                  cfg_.safety.fall.max_tilt_deg, cfg_.safety.fall.hold_s);
+    } else {
+      RCLCPP_WARN(get_logger(), "fall detection OFF (safety.fall.enabled: false)");
+    }
 
     // reliable + depth 1: compatible with both reliable and best-effort subscribers
     // Topic names are RELATIVE to the node's namespace: /nova (lower body, the default) gives
@@ -321,6 +340,26 @@ class NovaControlNode : public rclcpp::Node {
         last_diag_ = t;
         publishDiagnostics(s);
       }
+    }
+  }
+
+  void onSensors(const nova_msgs::msg::Observation& m) {
+    if (m.source != "sensors") return;
+    nova::ImuSample x;
+    x.valid = m.imu_valid;
+    x.has_orientation = m.imu.orientation_covariance[0] != -1.0;
+    x.qw = m.imu.orientation.w;
+    x.qx = m.imu.orientation.x;
+    x.qy = m.imu.orientation.y;
+    x.qz = m.imu.orientation.z;
+    x.ax = m.imu.linear_acceleration.x;
+    x.ay = m.imu.linear_acceleration.y;
+    x.az = m.imu.linear_acceleration.z;
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const std::string why = fall_.update(t, x);
+    if (!why.empty()) {
+      ctl_->externalFault(why);
+      RCLCPP_ERROR(get_logger(), "%s -> DAMP", why.c_str());
     }
   }
 
@@ -603,6 +642,9 @@ class NovaControlNode : public rclcpp::Node {
   rclcpp::CallbackGroup::SharedPtr cb_subs_, cb_srvs_;
   rclcpp::Subscription<nova_msgs::msg::Actions>::SharedPtr actions_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr estop_sub_;
+  rclcpp::CallbackGroup::SharedPtr cb_fall_;
+  rclcpp::Subscription<nova_msgs::msg::Observation>::SharedPtr fall_sub_;
+  nova::FallDetector fall_;
   rclcpp::Publisher<nova_msgs::msg::Observation>::SharedPtr obs_pub_;
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr js_pub_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diag_pub_;

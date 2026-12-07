@@ -369,6 +369,12 @@ range; `--ankle left_ankle` for the other side. **To change** the sign test's ca
 | `ros2 run nova_control nova_health --print` | **robot health**: every control node, motors, sensors, Pi temperature, under-voltage, disk, CAN watchdog. Publishes `/nova/health` (2 Hz) + `/diagnostics`. Never commands anything. Both bodies: `--ros-args -p instances:="['/nova','/nova/upper']"`; with the IMU node: `-p expect_sensors:=true` | node running |
 | `ros2 topic echo /nova/health` | the one-line verdict (OK / WARN / ERROR + worst problems) | nova_health running |
 | `ros2 run nova_control nova_supervisor` | **DAMPs the robot** when `/nova/health` is ERROR > 1 s or silent, or a heartbeat stops. Heartbeats: `--ros-args -p heartbeats:="['/operator/ok:0.3']"`. Status on `/nova/supervisor`. Can only call `damp` | node + nova_health running |
+| `python3 tools/fake_imu.py fall` | **fake IMU** to test fall detection without the real one: publishes `/nova/observations` source `sensors` at 200 Hz with a scripted base tilt. Scenarios: `still [--tilt DEG]`, `lean`, `spike`, `invalid`, `fall`, `getup` (`--list` says what each must do). `--accel-only` = no orientation. Prints the controller mode at the end | node or simulator running. **Refuses domain 0 (real robot) unless `--real`**: it DAMPs the leg; never run it next to a real IMU node |
+
+**Fall detection** (in the node itself, not the supervisor): base tilt above `safety.fall.max_tilt_deg`
+(60°) for `hold_s` (0.1 s) → DAMP, once per fall, re-armed after `rearm_s` (1 s) upright. Change the
+numbers in `nova_robot.yaml` → `safety.fall`, then `make-config` again. Without an IMU it does nothing;
+a silent IMU is caught by `nova_health -p expect_sensors:=true` + the supervisor.
 
 Details and thresholds: MANUAL §12.
 
@@ -409,9 +415,10 @@ Any tool works the same way (e.g. `move_policy.yaml` + `showcase.py`). Shortcut:
 
 | command | what | time |
 |---|---|---|
-| `scripts/check_all.sh` | build + C++ tests (89) + Python tool tests (81) + syntax + course solutions | ~2 min |
-| `scripts/check_all.sh --sim` | + simulator end-to-end smoke test (domain 78) | +2 min |
+| `scripts/check_all.sh` | build + C++ tests (100) + Python tool tests (84) + syntax + course solutions | ~2 min |
+| `scripts/check_all.sh --sim` | + simulator smoke test (domain 78), supervisor (79) and fall detection (76) | +4 min |
 | `scripts/sim_supervisor.sh` | supervisor scenarios in the simulator (domain 79) | ~1 min |
+| `scripts/sim_fall.sh` | fall detection with the fake IMU, 9 scenarios in the simulator (domain 76) | ~1.5 min |
 | `colcon build --packages-select nova_control` | rebuild one package | |
 | `colcon test --packages-select nova_motor_core && colcon test-result --verbose` | C++ tests only | |
 | `python3 -m unittest discover -s tools/tests -v` | Python tool tests only | ~15 s |

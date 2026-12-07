@@ -66,7 +66,7 @@ hb_on
 sleep 2
 # health_error_s 3: reading the mode takes ~1.5 s, so a 1 s debounce could not be checked
 bg "$INSTALL/nova_control/lib/nova_control/nova_supervisor" --ros-args \
-   -p heartbeats:="['/operator/ok:0.3']" -p health_error_s:=3.0
+   -p heartbeats:="['/operator/ok:0.5']" -p health_error_s:=3.0
 sleep 4
 
 enable; sleep 5

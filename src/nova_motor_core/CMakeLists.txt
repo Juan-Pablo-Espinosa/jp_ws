@@ -18,6 +18,7 @@ add_library(${PROJECT_NAME} SHARED
   src/can_transport.cpp
   src/config.cpp
   src/ankle.cpp
+  src/fall.cpp
   src/controller.cpp
   src/blackbox.cpp
 )
@@ -46,6 +47,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_protocol ${PROJECT_NAME})
   ament_add_gtest(test_ankle test/test_ankle.cpp)
   target_link_libraries(test_ankle ${PROJECT_NAME})
+  ament_add_gtest(test_fall test/test_fall.cpp)
+  target_link_libraries(test_fall ${PROJECT_NAME} ${PROJECT_NAME}_sim)
+  target_compile_definitions(test_fall PRIVATE
+    NOVA_EXAMPLE_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/../nova_control/config/nova_robot.yaml"
+    NOVA_UPPER_EXAMPLE_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/../nova_control/config/upper_body.example.yaml")
   ament_add_gtest(test_controller test/test_controller.cpp)
   target_link_libraries(test_controller ${PROJECT_NAME} ${PROJECT_NAME}_sim)
   target_compile_definitions(test_controller PRIVATE

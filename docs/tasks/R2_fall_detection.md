@@ -1,5 +1,22 @@
 # R2: Fall detection ●● 🔴
 
+> **Status 2026-12-06: done by Claude, simulator only** (JP asked for it ahead of S1). What was built,
+> and where it differs from the design below:
+> - `src/nova_motor_core/src/fall.cpp` (`FallDetector`, no ROS): tilt from the IMU quaternion, or
+>   from the accelerometer when there is no orientation. Tilt > `safety.fall.max_tilt_deg` (60°)
+>   for `hold_s` (0.1 s) → `externalFault` → DAMP, **once per fall**; re-armed after `rearm_s`
+>   (1 s) upright. Invalid samples restart the timer and never decide anything.
+> - It runs in the node's IMU callback (own callback group), not inside `tick()`: the fault lands
+>   on the next tick (≤ 5 ms later). The controller stays motor-only.
+> - It acts in every powered mode (ENABLING, SOFT_START, STANDBY, ACTIVE), not only ACTIVE. In
+>   DISABLED it only logs.
+> - **Not done: "IMU invalid while ACTIVE → DAMP".** Today a dead IMU is caught by
+>   `nova_health expect_sensors` + `nova_supervisor` (≥ 1 s). A fast IMU watchdog in ACTIVE is a
+>   follow-up (ask JP).
+> - Tests: `test/test_fall.cpp` (10), `tools/tests/test_fake_imu.py` (3), `scripts/sim_fall.sh`
+>   (9 scenarios with `tools/fake_imu.py`). Robot check after S1: tilt the base past 60° by hand in
+>   STANDBY → DAMP.
+
 **Suggested: anyone after T0, with JP reviewing. Needs: S1 (IMU) to run for real; the code and tests can be written before. Simulator and unit tests.**
 
 ## Why

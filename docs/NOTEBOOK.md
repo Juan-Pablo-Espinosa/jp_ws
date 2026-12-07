@@ -61,7 +61,8 @@ Legend: [JP] needs JP on the robot · [code] code work · [policy] for whoever t
 12. [policy][code] **Policy link**: the Jetson copies the observation stamp into the action;
     measure `obs_to_action_latency`; confirm the observation has everything the policy uses
     (IMU from the sensors node).
-13. [code] **Fall detection** (TASKS R2), a **fault-injection soak test** (motor dropout, policy stop,
+13. [code] ✓ **Fall detection** (R2, 2026-12-06, simulator only; check on the robot once S1's IMU
+    runs). Left: a fast "no valid IMU while ACTIVE → DAMP" watchdog, a **fault-injection soak test** (motor dropout, policy stop,
     bus errors), first policy runs in a harness.
 14. [hw][code] **Leadscrew limit switches** (one NC switch per limb at the retracted end): home at
     every start, before walking. ✓ Meanwhile (2026-12-06): a save taken while the screw MOVED is not
@@ -177,6 +178,29 @@ these pins (verify on the board). Analog foot sensors (FSR) need an ADC: the Pi 
 ---
 
 ## Diary
+
+### 2026-12-06 night (Claude): fall detection (R2) with a fake IMU
+
+- **Git:** JP's push failed through a dead VS Code login socket. The Pi's default SSH key
+  (`~/.ssh/id_ed25519`, "robot-pi") is the **team deploy key for gr0x_robot_ws**: don't overwrite it.
+  `jp_ws` now pushes with JP's own key `~/.ssh/id_ed25519_jp` (repo setting `core.sshCommand`). Pushed 9c1b023.
+- **Fall detection:** `FallDetector` in `nova_motor_core` (`fall.hpp/.cpp`). Base tilt from the IMU
+  quaternion (or the accelerometer if there is no orientation) > 60° for 0.1 s → fault → DAMP.
+  Fires once per fall, re-arms after 1 s upright. Invalid samples (imu_valid false, not a rotation,
+  free fall, NaN) restart the timer. Config `safety.fall` (enabled, max_tilt_deg 20..85,
+  hold_s 0..0.5, rearm_s). The node and the simulator subscribe to `/nova/observations` source
+  `sensors`. With no IMU nothing changes. In DISABLED it only logs.
+- **`tools/fake_imu.py`:** publishes the IMU like the future sensors node, with scenarios
+  `still/lean/spike/invalid/fall/getup`, `--accel-only`. It refuses domain 0 unless `--real`.
+- **`scripts/sim_fall.sh`** (domain 76, in `check_all.sh --sim`) runs 9 scenarios: leaning to
+  50°, an 80° spike of 60 ms and an invalid IMU don't DAMP; a fall does, with both IMU kinds; after
+  getting up it is armed again. **ALL PASS.**
+- **Tests:** 10 new C++ → 100 pass; 3 new tool tests → 84 pass; sim smoke ALL PASS. Clean env.
+- **Supervisor flake repeated** (test heartbeat 0.31 s against 0.30, right after the smoke test).
+  As planned, the test heartbeat limit is now 0.5 s (only in `sim_supervisor.sh`; the supervisor is
+  unchanged).
+- **Not done (ask JP):** DAMP when the IMU goes invalid or silent while ACTIVE, within ~50 ms. Today
+  that takes ≥ 1 s (health + supervisor). Needed before the policy runs.
 
 ### 2026-12-06 evening (Claude): docs, leadscrew safety
 

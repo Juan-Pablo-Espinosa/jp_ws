@@ -89,6 +89,15 @@ safety:
   # recording continues blackbox_post_s more, then goes to <state_dir>/blackbox/*.csv (newest 50).
   blackbox_seconds: 4.0
   blackbox_post_s: 1.0
+  # Fall detection (2026-12-06): base (pelvis) tilt above max_tilt_deg for hold_s -> fault -> DAMP
+  # (left only by the operator). Uses the IMU from the sensors node (/nova/observations, source
+  # "sensors"); with no IMU it does nothing. Re-arms after rearm_s upright. Test without hardware:
+  # tools/fake_imu.py. The IMU must be published in the base frame.
+  fall:
+    enabled: true
+    max_tilt_deg: 60.0
+    hold_s: 0.1
+    rearm_s: 1.0
 
 # =====================================================================================
 #  MEASURED RANGES  <<< EDIT HERE when a range changes (nothing else to change) >>>

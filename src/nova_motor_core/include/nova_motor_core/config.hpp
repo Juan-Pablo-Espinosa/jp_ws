@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "nova_motor_core/fall.hpp"
 #include "nova_motor_core/protocol.hpp"
 
 namespace nova {
@@ -155,6 +156,8 @@ struct SafetyConfig {
   // recording post_s more seconds, then the node writes it to state_dir/blackbox/*.csv
   double blackbox_seconds = 4.0;
   double blackbox_post_s = 1.0;
+  // fall detection from the IMU (needs the sensors node; without an IMU it does nothing)
+  FallConfig fall;
 };
 
 struct RtConfig {

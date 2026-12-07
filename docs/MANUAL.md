@@ -253,6 +253,7 @@ From the outermost (hardware) to the innermost. **Each has a test or a tool guar
 | CAN watchdog | nothing goes out for 1 s | says why; asks the root service to reset a hung interface | §11 |
 | leadscrew guards | overloaded / jammed / out of travel / unhomed | slow down / hold / fault / refuse to move | §9 |
 | black box | any fault | last 4 s + 1 s after, every joint + motor → CSV | `state/blackbox/` |
+| fall detection | base tilt > 60° for 0.1 s (IMU from the sensors node; no IMU = inactive) | fault → DAMP, once per fall; re-arms after 1 s upright | `fall.cpp`, `safety.fall` |
 | health monitor | anything unhealthy anywhere | one robot-wide ERROR on `/nova/health` (reports, never commands) | §12 |
 | supervisor | health ERROR > 1 s, health silent, a heartbeat silent (operator, Jetson…) | DAMP (its only power); blocks re-enabling while it lasts | §12 |
 | bench tool guards | unsafe config (full strength, stale, steps on the policy level) | the tool refuses to run | `tools/` |
@@ -433,7 +434,7 @@ ros2 topic echo /nova/supervisor                                        # its ve
 - **After a trip,** the operator re-enables as usual. If the problem is still there, the soft start is DAMPed again at once, so **you cannot run while it lasts**.
 - **Heartbeats** are any `std_msgs/Header` topic. A heartbeat that stops is the safe way to build a software e-stop: the operator station sends "OK to run" while a button is held (task R3).
 - **Its own heartbeat** is `/nova/supervisor` (2 Hz).
-- **Where its checks stop.** The fast checks stay in the 200 Hz controller (action watchdog, faults, limits, fall detection later). The supervisor adds the slow, robot-wide ones.
+- **Where its checks stop.** The fast checks stay in the 200 Hz controller (action watchdog, faults, limits, fall detection). The supervisor adds the slow, robot-wide ones.
 - **How it was tested.** `tools/tests/test_supervisor.py` (logic) and `scripts/sim_supervisor.sh`, which drives 8 scenarios against the real controller in the simulator. Both run in `check_all.sh --sim` and CI.
 
 > **2026-12-02 finding:** the lower-body Pi logged **111 under-voltage events** since boot
@@ -637,7 +638,7 @@ what to randomize): [`RL_TRAINING_NOTES.md`](RL_TRAINING_NOTES.md).
 - [ ] Sim2sim: the deploy code runs the policy in MuJoCo before the robot.
 - [ ] The actuator model in training has the measured friction (static = breakaway, dynamic = moving), armature, torque-speed limits and a command delay. Latency is randomized around the measured `obs_to_action_latency`.
 - [ ] Safety wrapper: NaN → damping, action clipping, every joint every step, `/nova/health` OK.
-- [ ] IMU running (task S1). Fall detection (tilt threshold → DAMP) exists (task R2).
+- [ ] IMU running (task S1), published in the base frame. Fall detection (R2) is done and simulator-tested (`scripts/sim_fall.sh`); check it on the robot with the real IMU: tilt the base by hand past 60° with the leg in STANDBY → DAMP.
 - [ ] Real-time setup done; `/diagnostics` shows `realtime: yes`.
 - [ ] The Pi's power is fixed (no under-voltage).
 - [ ] First runs: hanging in the gantry, then feet touching, then supported standing.
@@ -695,15 +696,15 @@ training (task S0).
 ## 24. File map
 
 ```
-src/nova_motor_core/   src/controller.cpp (all logic) · protocol.cpp · can_transport.cpp · config.cpp
-                       test/test_controller.cpp (behaviour tests) · test/fake_bus.* (simulated motors)
+src/nova_motor_core/   src/controller.cpp (all logic) · protocol.cpp · can_transport.cpp · config.cpp · fall.cpp
+                       test/test_controller.cpp (behaviour tests) · test/test_fall.cpp · test/fake_bus.* (simulated motors)
 src/nova_control/      src/nova_control_node.cpp · config/nova_robot.yaml · launch/ · systemd/
                        scripts/novactl · scripts/nova_health
 src/nova_sim/          the simulator node + launch
 src/nova_ros2_control/ the ros2_control front-end
 tools/                 move · bench_check · characterize · traj_test · read_leg · check_bus · slow_test ·
-                       leadscrew_trim · leadscrew_set · ankle_explore · ankle_test · showcase · nova_link (shared harness) · tests/
-scripts/               check_all.sh · sim_smoke.sh
+                       leadscrew_trim · leadscrew_set · ankle_explore · ankle_test · showcase · fake_imu · nova_link (shared harness) · tests/
+scripts/               check_all.sh · sim_smoke.sh · sim_supervisor.sh · sim_fall.sh
 docs/                  MANUAL (this) · COMMANDS · ARCHITECTURE · TASKS · NOTEBOOK · BENCH_TESTS · research/
 learning/              the course (lessons, exercises, quiz)
 calibration/           joint zeros          state/  runtime data (not in git)

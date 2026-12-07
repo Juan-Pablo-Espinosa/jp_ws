@@ -38,6 +38,8 @@ if [ "${1:-}" = "--sim" ]; then
   "$REPO/scripts/sim_smoke.sh" || FAILS+=("sim smoke")
   step "Simulator: supervisor scenarios"
   "$REPO/scripts/sim_supervisor.sh" || FAILS+=("sim supervisor")
+  step "Simulator: fall detection with a fake IMU"
+  "$REPO/scripts/sim_fall.sh" || FAILS+=("sim fall")
 fi
 
 echo

@@ -33,6 +33,7 @@
 #include "fake_bus.hpp"
 #include "nova_motor_core/config.hpp"
 #include "nova_motor_core/controller.hpp"
+#include "nova_motor_core/fall.hpp"
 
 using namespace std::chrono_literals;
 using nova::Command;
@@ -125,6 +126,31 @@ class SimNode : public rclcpp::Node {
     act_sub_ = create_subscription<nova_msgs::msg::Actions>(
         "actions", rclcpp::SensorDataQoS().keep_last(1),
         [this](nova_msgs::msg::Actions::SharedPtr m) { ctl_->submitActions(m->name, m->position); });
+    // fall detection exactly as nova_control does it (IMU: tools/fake_imu.py, source "sensors")
+    fall_ = nova::FallDetector(cfg_.safety.fall);
+    if (cfg_.safety.fall.enabled)
+      fall_sub_ = create_subscription<nova_msgs::msg::Observation>(
+          "observations", rclcpp::SensorDataQoS().keep_last(5),
+          [this](nova_msgs::msg::Observation::SharedPtr m) {
+            if (m->source != "sensors") return;
+            nova::ImuSample x;
+            x.valid = m->imu_valid;
+            x.has_orientation = m->imu.orientation_covariance[0] != -1.0;
+            x.qw = m->imu.orientation.w;
+            x.qx = m->imu.orientation.x;
+            x.qy = m->imu.orientation.y;
+            x.qz = m->imu.orientation.z;
+            x.ax = m->imu.linear_acceleration.x;
+            x.ay = m->imu.linear_acceleration.y;
+            x.az = m->imu.linear_acceleration.z;
+            const double t =
+                std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            const std::string why = fall_.update(t, x);
+            if (!why.empty()) {
+              ctl_->externalFault(why);
+              std::printf("%s -> DAMP\n", why.c_str());
+            }
+          });
     const std::pair<const char*, Command> services[] = {
         {"enable", Command::Enable}, {"arm", Command::Arm},     {"disarm", Command::Disarm},
         {"damp", Command::Damp},     {"disable", Command::Disable}, {"estop", Command::Estop},
@@ -223,6 +249,8 @@ class SimNode : public rclcpp::Node {
   rclcpp::Publisher<nova_msgs::msg::Observation>::SharedPtr obs_pub_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diag_pub_;
   rclcpp::Subscription<nova_msgs::msg::Actions>::SharedPtr act_sub_;
+  rclcpp::Subscription<nova_msgs::msg::Observation>::SharedPtr fall_sub_;
+  nova::FallDetector fall_;
   std::vector<rclcpp::ServiceBase::SharedPtr> srvs_;
   std::string diag_name_;
   std::atomic<bool> running_{false};

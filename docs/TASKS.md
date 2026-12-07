@@ -104,7 +104,7 @@ Difficulty: ● small · ●● medium · ●●● large. Area colours as in CO
 Small, separate pieces on top of the core. 🟢 = new script/package, 🔴 = core, JP reviews.
 - **R1 ✓ Supervisor** (done 2026-12-04): `nova_supervisor` DAMPs on health ERROR / silence and on
   lost heartbeats; it can only call `damp`. Tested in the simulator (`scripts/sim_supervisor.sh`).
-- **R2 ●● Fall detection** 🔴: in the 200 Hz loop, base tilt > 60° (or gravity's upright component
+- **R2 ●● Fall detection** ✅ 2026-12-06 (simulator only; robot check needs S1) 🔴: in the 200 Hz loop, base tilt > 60° (or gravity's upright component
   < 0.7) for N ticks -> latched DAMP (needs S1's IMU). *Done when* unit-tested with a fake IMU and
   shown in the simulator.
 - **R3 ●● Software e-stop as "OK to run"** 🔴: today `/nova/estop` is a latch you publish to;
